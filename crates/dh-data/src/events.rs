@@ -397,6 +397,12 @@ pub enum Trigger {
         country: Option<String>,
         value: f64,
     },
+    /// `province_revoltrisk = { province = P value = N }` (`0x73C510`):
+    /// the effective revolt risk of P is at least N.
+    RevoltRisk {
+        province: i64,
+        value: f64,
+    },
     /// `<division type> = N`: divisions of that type (evaluation not
     /// traced).
     Divisions {
@@ -575,6 +581,10 @@ impl Trigger {
                 let (country, value) = country_value();
                 Trigger::LandPercentage { country, value }
             }
+            "province_revoltrisk" => Trigger::RevoltRisk {
+                province: atoi(get("province").unwrap_or("")),
+                value: atof(get("value").unwrap_or("")),
+            },
             k if TRIGGER_KEYS.contains(&k) => Trigger::Unknown {
                 key,
                 value: value.clone(),
@@ -642,6 +652,7 @@ impl Trigger {
             Trigger::UnderAttack(_) => "under_attack",
             Trigger::LostNational { .. } => "lost_national",
             Trigger::LandPercentage { .. } => "land_percentage",
+            Trigger::RevoltRisk { .. } => "province_revoltrisk",
             Trigger::Divisions { kind, .. } => kind,
             Trigger::Unknown { key, .. } => key,
         }

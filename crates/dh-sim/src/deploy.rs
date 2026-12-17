@@ -779,8 +779,8 @@ impl World {
 }
 
 /// Building slots of naval and air bases ([`dh_data::production::BUILDINGS`]).
-const NAVAL_BASE: usize = 7;
-const AIR_BASE: usize = 6;
+pub(crate) const NAVAL_BASE: usize = 7;
+pub(crate) const AIR_BASE: usize = 6;
 
 /// Whether division `d` takes a brigade of type `kind` (`0x4A4000`, 🔎): its
 /// type allows it and a slot is free.

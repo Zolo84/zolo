@@ -477,7 +477,7 @@ weather = {
 | `manpower` | double | людські ресурси | усі | `:2448-2460` |
 | `max_manpower` | double | макс. людських ресурсів | усі | `:2463-2475` |
 | `points` | int | переможні очки (VP) | усі | `:2478-2490` |
-| `province_revoltrisk` | double | ризик повстання | усі | `:2493-2505` |
+| `province_revoltrisk` | double | у DH 1.05.1 — **націоналізм** провінції, без обмежень (revolt.md §3) | усі | `:2493-2505` |
 | `weather` | ident | поточна погода: `clear`, `winter` (мерзлий ґрунт), `raining`, `snowing`, `storm`, `blizzard`, `muddy`; гра не приймає `frozen` — пише помилку й зберігає «невідому» погоду 7 (weather.md §3) | усі | `:2508-2526`, `Models/Scenarios.cs:167-177` |
 | `name` | str\|ident | ключ локалізації назви провінції (перевизначення) | **DH** | `:2528-2544` |
 

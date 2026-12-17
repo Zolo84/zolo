@@ -140,11 +140,49 @@ pub struct Params {
     pub country_supply_distance: f32,   // country[10]
     /// Hourly ORG of rebels.
     pub rebel_org: f32, // mod[21]
+
+    // Revolt risk, nationalism and rebels (`re/revolt/revolt.md` §0.2).
+    /// TC load per point of a controlled province's revolt risk, × 0.01.
+    pub load_partisans: f32, // economy[22]
+    /// A province that changes hands outside its new owner's national ones
+    /// starts with this nationalism, plus the province's manpower times
+    /// the next, at most the maximum.
+    pub nationalism_start: f32, // economy[42]
+    pub nationalism_per_manpower: f32, // economy[43]
+    pub max_nationalism: f32,          // economy[44]
+    /// The base revolt risk's cap (`_ftol` when used).
+    pub max_revolt_risk: f32, // economy[45]
+    /// What nationalism loses every month.
+    pub nationalism_decay: f32, // economy[46]
+    /// Percent chance that a new rebel division is infantry, not militia
+    /// (`_ftol`).
+    pub rebel_infantry: i32, // mod[17]
+    /// Rebels' models: −1 the first, 0 the controller's newest, `L` one of
+    /// the newest `L + 1`.
+    pub rebel_tech_level: i32, // mod[18]
+    /// A new rebel division's strength range.
+    pub rebel_min_str: f32, // mod[19]
+    pub rebel_max_str: f32,            // mod[20]
+    /// Additions to a revolt roll (`_ftol`): rebel-owned neighbour,
+    /// occupied enemy province, mountain, hills, forest, jungle, marsh,
+    /// desert, plains, urban, air or naval base.
+    pub rebel_bonus: [i32; 11], // mod[22..=32]
+    /// Months after which an empty rebel-held province goes back to its
+    /// owner.
+    pub rebel_return_months: i32, // mod[33]
+    /// Starting efficiency of the `anti_partisan_duty` mission and the
+    /// suppression factor it gives in the stack's own province.
+    pub anti_partisan_efficiency: f32, // mission[21]
+    pub anti_partisan_suppression: f32, // mission[22]
+    /// Days since a province last changed controller before rebels may
+    /// make it a new country ("Min. days after last province controller
+    /// change … Used by revolters too").
+    pub release_days: i32, // ai[30]
     /// Command limits by leader rank 0..=3; every lower rank counts as 3.
     pub land_command_limit: [u32; 4], // combat[39..=42]
-    pub air_command_limit: [u32; 4],    // combat[43..=46]
-    pub naval_command_limit: [u32; 4],  // combat[47..=50]
-    pub hq_command_factor: u32,         // combat[51]
+    pub air_command_limit: [u32; 4],   // combat[43..=46]
+    pub naval_command_limit: [u32; 4], // combat[47..=50]
+    pub hq_command_factor: u32,        // combat[51]
     /// Divisions an air group holds at most ("Maximum sizes of
     /// air-stacks"; `[0xDC15D4]` in `0x49FC40`, units-events.md §2.4).
     pub max_air_stack: u32, // combat[58]
@@ -152,9 +190,9 @@ pub struct Params {
     /// average more than this speed (km/h), by the bonus per km/h above it,
     /// up to the given range.
     pub event_speed_min: f32, // combat[230]
-    pub event_speed_range: f32,         // combat[231]
-    pub event_speed_bonus: f32,         // combat[232]
-    pub event_hours: u64,               // combat[233]
+    pub event_speed_range: f32,        // combat[231]
+    pub event_speed_bonus: f32,        // combat[232]
+    pub event_hours: u64,              // combat[233]
     /// Damage taken during each combat event, by event: ORG and STR taken
     /// by attackers, then ORG and STR taken by defenders.
     pub event_damage: [[f32; 4]; 7], // combat[234..=261]
@@ -332,6 +370,21 @@ impl Default for Params {
             supply_distance: 1.0,
             country_supply_distance: 1.0,
             rebel_org: 0.2,
+            load_partisans: 12.0,
+            nationalism_start: 15.0,
+            nationalism_per_manpower: 0.0,
+            max_nationalism: 30.0,
+            max_revolt_risk: 100.0,
+            nationalism_decay: 0.125,
+            rebel_infantry: 0,
+            rebel_tech_level: -1,
+            rebel_min_str: 100.0,
+            rebel_max_str: 100.0,
+            rebel_bonus: [0; 11],
+            rebel_return_months: 1_000_000,
+            anti_partisan_efficiency: 1.0,
+            anti_partisan_suppression: 2.0,
+            release_days: 90,
             land_command_limit: [12, 9, 3, 1],
             air_command_limit: [24, 16, 8, 4],
             naval_command_limit: [30, 18, 12, 6],
@@ -553,6 +606,33 @@ impl Params {
         f("country", 11, &mut p.repair_modifier);
         f("country", 10, &mut p.country_supply_distance);
         f("mod", 21, &mut p.rebel_org);
+        for (section, n, v) in [
+            ("economy", 22, &mut p.load_partisans),
+            ("economy", 42, &mut p.nationalism_start),
+            ("economy", 43, &mut p.nationalism_per_manpower),
+            ("economy", 44, &mut p.max_nationalism),
+            ("economy", 45, &mut p.max_revolt_risk),
+            ("economy", 46, &mut p.nationalism_decay),
+            ("mod", 19, &mut p.rebel_min_str),
+            ("mod", 20, &mut p.rebel_max_str),
+            ("mission", 21, &mut p.anti_partisan_efficiency),
+            ("mission", 22, &mut p.anti_partisan_suppression),
+        ] {
+            f(section, n, v);
+        }
+        // `_ftol` of the stored floats (`0x78C273..0x78C31E`).
+        let ftol = |section: &str, n: usize, v: &mut i32| {
+            if let Some(x) = misc.get(section, n) {
+                *v = x as f32 as i32;
+            }
+        };
+        ftol("mod", 17, &mut p.rebel_infantry);
+        ftol("mod", 18, &mut p.rebel_tech_level);
+        for (k, v) in p.rebel_bonus.iter_mut().enumerate() {
+            ftol("mod", 22 + k, v);
+        }
+        ftol("mod", 33, &mut p.rebel_return_months);
+        ftol("ai", 30, &mut p.release_days);
         f("country", 12, &mut p.research_modifier);
         for (n, v) in [
             (5, &mut p.invention_events),

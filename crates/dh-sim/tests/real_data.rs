@@ -1963,9 +1963,34 @@ fn a_year_of_1936_events() {
         return;
     };
     let ctx = sim.system::<dh_sim::Events>().unwrap().ctx.clone().unwrap();
-    sim.add_system(dh_sim::Deployment::new(ctx));
+    sim.add_system(dh_sim::Deployment::new(ctx.clone()));
+    sim.add_system(dh_sim::Revolts::new(ctx));
     let start = sim.world.clone();
     sim.run_days(365);
+    let r = sim.system::<dh_sim::Revolts>().unwrap();
+    let risky = sim
+        .world
+        .province_risk
+        .values()
+        .filter(|x| x.risk > 0)
+        .count();
+    eprintln!(
+        "revolts: {} provinces at risk at the end; rebels rose in {:?}; countries risen: {:?}; rebel stacks {}, rebel-held provinces {:?}",
+        risky,
+        r.uprisings,
+        r.risen,
+        sim.world
+            .units
+            .iter()
+            .filter(|u| u.owner == "REB" && u.unit.location.is_some())
+            .count(),
+        sim.world
+            .controller
+            .iter()
+            .filter(|(_, c)| *c == "REB")
+            .map(|(p, _)| *p)
+            .collect::<Vec<_>>(),
+    );
     let e = sim.system::<dh_sim::Events>().unwrap();
     let w = &sim.world;
     let changed = |f: &dyn Fn(&str, &World) -> Option<String>| {
@@ -2506,4 +2531,138 @@ fn nationalist_victory_removes_the_foreign_divisions() {
     assert!(w.leaders[&3466].unit.is_none());
     // `transport_pool` +25, then −50 (no floor).
     assert_eq!(w.countries["SPA"].stock.transports, transports - 25.0);
+}
+
+/// The vanilla 1936 world with what the revolt risk reads: misc, the
+/// policies, the ministers (the ideology matrix) and the provinces'
+/// manpower.
+fn revolt_world_1936() -> Option<(MoveContext, World)> {
+    let vfs = game_vfs()?;
+    let (ctx, scenario) = load()?;
+    let (mut world, _) = World::from_scenario(&scenario);
+    world.load_misc(&vfs).unwrap();
+    world.load_policies(&vfs).unwrap();
+    world.load_ministers(&vfs, &ctx.units);
+    world.set_continents(&ctx);
+    world.update_revolt_risks(&ctx);
+    Some((ctx, world))
+}
+
+/// `re/revolt/revolt.md` §6 and its review §9: at the 1936 start 90
+/// provinces have a base risk — Spain's 31 cores 3 each (dissent 30,
+/// freedom 7 → ×1.1, democratic 9 → ×0.96), and 1 in the non-national
+/// provinces of Britain (39), France (10), Japan (7), Italy (2) and
+/// Portugal (1) outside Africa and the relief regions. Troops leave 3 in
+/// exactly 15 Spanish provinces: Bilbao (331) has no Spanish stack in it
+/// or next to it, Madrid's (341) 8.3 suppression clears it, Huesca (329)
+/// and Zaragoza (330) keep 1 after Tarragona's 1.8. Bilbao's 3 takes 0.06
+/// of Spain's IC and adds 0.36 to its supply load.
+#[test]
+fn revolt_risk_at_the_1936_start() {
+    let Some((ctx, world)) = revolt_world_1936() else {
+        return;
+    };
+    let mut by_holder: std::collections::BTreeMap<String, Vec<(u32, i32)>> = Default::default();
+    for (&p, r) in &world.province_risk {
+        if r.base != 0 {
+            let holder = world.risk_holder(p).unwrap().to_owned();
+            by_holder.entry(holder).or_default().push((p, r.base));
+        }
+    }
+    let counts: Vec<(&str, usize)> = by_holder
+        .iter()
+        .map(|(t, v)| (t.as_str(), v.len()))
+        .collect();
+    eprintln!("base risk by holder: {counts:?}");
+    assert_eq!(
+        counts,
+        [
+            ("ENG", 39),
+            ("FRA", 10),
+            ("ITA", 2),
+            ("JAP", 7),
+            ("POR", 1),
+            ("SPR", 31)
+        ]
+    );
+    for (t, v) in &by_holder {
+        let want = if t == "SPR" { 3 } else { 1 };
+        assert!(v.iter().all(|&(_, b)| b == want), "{t}: {v:?}");
+    }
+    let threes: Vec<u32> = world
+        .province_risk
+        .iter()
+        .filter(|(_, r)| r.risk == 3)
+        .map(|(&p, _)| p)
+        .collect();
+    assert_eq!(
+        threes,
+        [331, 332, 333, 334, 346, 347, 349, 350, 351, 536, 537, 961, 962, 964, 965]
+    );
+    let at = |p: u32| world.province_risk[&p];
+    assert_eq!(
+        (at(331).base, at(331).suppression, at(331).risk),
+        (3, 0.0, 3)
+    );
+    assert!((at(341).suppression - 8.3).abs() < 1e-5, "{:?}", at(341));
+    assert_eq!(at(341).risk, 0);
+    for p in [329, 330] {
+        assert!((at(p).suppression - 1.8).abs() < 1e-5, "{p}: {:?}", at(p));
+        assert_eq!(at(p).risk, 1);
+    }
+    // Britain's Caribbean colony: 0.57 → 1.
+    assert_eq!((world.risk_holder(538), at(538).risk), (Some("ENG"), 1));
+
+    // Bilbao's share of the IC and the load, alone.
+    let mut alone = world.clone();
+    for (p, r) in alone.province_risk.iter_mut() {
+        if *p != 331 {
+            r.risk = 0;
+        }
+    }
+    let (b, b0) = alone.ic_bases(&ctx, "SPR");
+    eprintln!("SPR IC base {b0} → {b} with Bilbao's risk");
+    assert!((b0 - b - 0.06).abs() < 1e-4, "{b0} {b}");
+    assert!((alone.partisan_load("SPR") - 0.36).abs() < 1e-6);
+    // All of Spain's: 60 points of risk (15 × 3, 5 × 2, 8 × 1), 0.12 of
+    // load each.
+    let total: i32 = world
+        .controller
+        .iter()
+        .filter(|(_, c)| *c == "SPR")
+        .map(|(&p, _)| world.revolt_risk(p))
+        .sum();
+    assert_eq!(total, 60);
+    assert!((world.partisan_load("SPR") - 7.2).abs() < 1e-4);
+}
+
+/// revolt.md §6, hypothetically: Germany (national socialist, freedom 2 →
+/// OCCUPIED_DISSENT 1.4, democratic 1 → PARTISAN_RISK 1.05) holding the
+/// Polish (paternal autocrat) province 303: `(1 + 2 + 1 + 9) · 1.4 · 1.05`
+/// = 19.11 → 19. The notes' 19 / 17 / 15 leave out the three German
+/// infantry divisions next door in 302 (`3 · 2 · 100 · 0.002` = 1.2):
+/// 18 without troops in 303, 16 with one infantry division (+2), 14 with
+/// it on `anti_partisan_duty` (+4).
+#[test]
+fn german_occupation_of_a_polish_province() {
+    let Some((ctx, mut world)) = revolt_world_1936() else {
+        return;
+    };
+    assert_eq!(world.owner[&303], "POL");
+    world.change_control(303, "GER", true);
+    world.update_revolt_risk(&ctx, 303);
+    let r = world.province_risk[&303];
+    eprintln!("GER in 303: {r:?}");
+    assert_eq!((r.base, r.risk), (19, 18));
+    assert!((r.suppression - 1.2).abs() < 1e-6);
+    let s = world.create_stack("GER", dh_data::Branch::Land, Some(303), "");
+    let doc = dh_text::script::parse_str("d = { type = infantry model = 0 strength = 100 }");
+    let d = dh_data::Division::from_block(doc.root.get_block("d").unwrap()).unwrap();
+    world.units[s].unit.divisions.push(d);
+    world.update_revolt_risk(&ctx, 303);
+    assert_eq!(world.revolt_risk(303), 16);
+    world.units[s].unit.raw =
+        dh_text::script::parse_str("mission = { type = anti_partisan_duty }").root;
+    world.update_revolt_risk(&ctx, 303);
+    assert_eq!(world.revolt_risk(303), 14);
 }

@@ -515,6 +515,8 @@ fn march(args: &Args) -> Result<(), String> {
     sim.add_system(economy);
     // The AI puts what production and events add to the pools on the map.
     sim.add_system(dh_sim::Deployment::new(ctx.clone()));
+    // The provinces' revolt risk, before the IC and TC that read it.
+    sim.add_system(dh_sim::Revolts::new(ctx.clone()));
     sim.add_system(dh_sim::Logistics::new(ctx.clone()));
     sim.add_system(dh_sim::Reinforce::new(ctx.clone()));
     sim.add_system(dh_sim::WeatherSystem::new(ctx.clone()));

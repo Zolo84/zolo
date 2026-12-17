@@ -69,12 +69,12 @@
 //! `A+0xE8D6+X`; trade bytes; war statistics and journals; news; the AI
 //! callbacks; units standing in foreign territory after peace (`0x44BAD0`);
 //! what a capture does to resource output, buildings, depots, convoys and
-//! construction (the engine has no state for them); nationalism and the
-//! dates of ownership and control; the "liberation" rule `0x4E8900` (taken
+//! construction (the engine has no state for them); the date of
+//! ownership; the "liberation" rule `0x4E8900` (taken
 //! here as "back to the owner"); claims; the production queue moving with
 //! an annexation (a game option); the sliders of a new country under
 //! `when = 1` (copied as in the other case) and its technologies; moving a
-//! puppet's capital (`0x449610`); rebels.
+//! puppet's capital (`0x449610`). Nationalism and rebels: [`crate::revolt`].
 
 use crate::{Country, Rng, World};
 use dh_data::diplomacy::{Alliance, Faction, Treaty, TreatyKind, War};
@@ -184,12 +184,18 @@ impl World {
         warnings.iter().map(ToString::to_string).collect()
     }
 
-    /// The provinces' continents, for the interventionism rule.
+    /// The provinces' continents, for the interventionism rule, and their
+    /// manpower, for the nationalism of a province changing hands.
     pub fn set_continents(&mut self, ctx: &crate::movement::MoveContext) {
         self.continents = ctx
             .provinces
             .iter()
             .map(|p| p.as_ref().map_or(0, |i| i.continent))
+            .collect();
+        self.province_manpower = ctx
+            .provinces
+            .iter()
+            .map(|p| p.as_ref().map_or(0.0, |i| i.manpower))
             .collect();
     }
 
@@ -1581,7 +1587,13 @@ impl World {
     /// the provinces, its capital (the static one if among them, else the
     /// first), `src`'s sliders, the ministers of its files and the cabinet
     /// check at 0.
-    fn create_country(&mut self, t: &str, src: &str, provinces: &[u32], _force_democracy: bool) {
+    pub(crate) fn create_country(
+        &mut self,
+        t: &str,
+        src: &str,
+        provinces: &[u32],
+        _force_democracy: bool,
+    ) {
         let s = self.revolt.get(t).cloned().unwrap_or_default();
         let sliders = self.countries.get(src).map(|c| c.policy);
         let rec = self
@@ -1593,8 +1605,10 @@ impl World {
         if let Some(v) = sliders {
             rec.policy = v;
         }
+        // Nationalism 0 (`0x4867D9`).
         for &q in provinces {
             self.set_owner(q, t);
+            self.set_nationalism(q, 0.0);
         }
         let capital = s
             .capital
@@ -1708,6 +1722,9 @@ impl World {
         let Some(o) = old else {
             return;
         };
+        // The date of the change (`P+0x3CE`, `0x4E738C`: only when there
+        // was a controller).
+        self.control_dates.insert(p, self.date);
         if self.countries.get(&o).is_some_and(|c| c.capital == Some(p))
             && self.countries.contains_key(n)
         {
@@ -1742,13 +1759,23 @@ impl World {
         }
     }
 
-    /// SetOwner (`0x4E6F40`, PROVCHANGEOWNER): `n` owns `p`; control
-    /// follows (not as a battle) when the old owner controlled it. Cores
-    /// do not change.
+    /// SetOwner (`0x4E6F40`): `n` owns `p`; control follows (not as a
+    /// battle) when the old owner controlled it. Cores do not change. A
+    /// province that had an owner and is not national for `n` gets the
+    /// starting nationalism (`MP · economy[43] + economy[42]`, at most
+    /// `economy[44]`: 15 in the shipped game).
     pub fn set_owner(&mut self, p: u32, n: &str) {
         let old = self.owner.get(&p).cloned();
         if old.as_deref() == Some(n) {
             return;
+        }
+        if old.is_some() && !self.is_national(n, p) {
+            let mp = self
+                .province_manpower
+                .get(p as usize)
+                .copied()
+                .unwrap_or(0.0);
+            self.set_starting_nationalism(p, mp);
         }
         let follows = old == self.controller.get(&p).cloned();
         self.owner.insert(p, n.to_owned());
@@ -1759,17 +1786,33 @@ impl World {
 
     /// PROVCHANGECONTROL (`0x47FFA0`): `n` takes control of `p` — the
     /// event commands `control` and `secedeprovince` without `battle`, a
-    /// capture by troops with it. A province of an ally `n` is not at war
-    /// with goes back to its owner instead (the rule `0x4E8900`,
-    /// simplified).
+    /// capture by troops with it. Rebels taking a province someone other
+    /// than its owner held free it for the owner; a province of an ally
+    /// `n` is not at war with goes back to its owner instead (the rule
+    /// `0x4E8900`, simplified).
     pub fn change_control(&mut self, p: u32, n: &str, battle: bool) {
         let mut new = n.to_owned();
         if let Some(o) = self.owner.get(&p) {
-            if o != n && self.diplomacy.allied(n, o) && !self.at_war(n, o) {
+            if n == crate::org::REBELS {
+                if self.controller.get(&p) != Some(o) {
+                    new = o.clone();
+                }
+            } else if o != n && self.diplomacy.allied(n, o) && !self.at_war(n, o) {
                 new = o.clone();
             }
         }
         self.set_controller(p, &new, battle);
+    }
+
+    /// PROVCHANGEOWNER (`0x4803B0`, the event command `secedeprovince`):
+    /// SetOwner when `n` does not own `p` yet, and the province's
+    /// nationalism drops to 0.
+    pub fn change_owner(&mut self, p: u32, n: &str) {
+        if self.owner.get(&p).is_some_and(|o| o == n) {
+            return;
+        }
+        self.set_owner(p, n);
+        self.set_nationalism(p, 0.0);
     }
 }
 

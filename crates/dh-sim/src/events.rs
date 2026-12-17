@@ -51,14 +51,14 @@
 //! `change_policy`, the post commands `headofstate` … `chiefofair`,
 //! `sleepminister`, `sleepleader` / `wakeleader`, the unit commands
 //! `add_corps`, `add_division`, `build_division`, `delete_unit` and
-//! `remove_division`, the flags, the technology commands;
+//! `remove_division`, `revolt`, the flags, the technology commands;
 //! [`crate::cabinet`], [`crate::diplomacy`], [`crate::deploy`] and
 //! [`crate::leaders`] have their rules), but the executor's tail
 //! `0x71B921` posts the messages of `dissent`, `money`, the resource
 //! pools, `manpowerpool`, `relation` / `set_relation`, `peace`,
 //! `belligerence`, `access`, `make_puppet`, `gain_tech` / `steal_tech`,
-//! `transport_pool` / `escort_pool` and of a stack `remove_division`
-//! emptied to the FIFO ([`Effect`]): they land after the whole action
+//! `transport_pool` / `escort_pool`, `province_revoltrisk` and of a stack
+//! `remove_division` emptied to the FIFO ([`Effect`]): they land after the whole action
 //! (and after choices queued before them), so later commands' triggers
 //! and events `trigger`ed by the same action do not see them yet. What
 //! these change: `dissent` (0..=100), `money` (not below 0 for the AI),
@@ -69,8 +69,11 @@
 //! `belligerence` (of `which`, at least 0), `access` (`which`'s record
 //! about this country), `gain_tech` (a blueprint), the transports and
 //! escorts (`int(value)`, no floor), `peace` and `make_puppet`
-//! ([`World::make_peace`], [`World::make_puppet`]). The division
-//! commands need the unit data of [`Events::ctx`]. What the
+//! ([`World::make_peace`], [`World::make_puppet`]), the nationalism of
+//! province `which` (`province_revoltrisk`, within 0..=30,
+//! [`World::add_nationalism`]). The division commands and `revolt`
+//! (rebels in province `which`, [`World::spawn_rebel`]) need the unit data
+//! of [`Events::ctx`]. What the
 //! diplomacy handlers post themselves (JOIN_WAR when a war calls allies
 //! in, …, [`World::messages`]) joins the same FIFO in order, after the
 //! command that posted it. Every other command is counted in
@@ -79,7 +82,8 @@
 //! **Triggers** (§3) are evaluated for the country the event is checked
 //! for; `minister`, the cabinet slots, `government`, `ideology` and
 //! `can_change_policy` follow [`crate::cabinet`], `guarantee` and the
-//! other pairs [`crate::diplomacy`]. Those without state here
+//! other pairs [`crate::diplomacy`], `province_revoltrisk` the province's
+//! effective risk ([`crate::revolt`]). Those without state here
 //! (difficulty, force ratios, division counts, `leader` before the
 //! leaders load,
 //! the untraced keys…) are false and counted in
@@ -225,6 +229,9 @@ pub enum Effect {
         unit: usize,
         id: Option<dh_data::TypeId>,
     },
+    /// `_CEUEVT_CHANGE_PROVINCE_RRISK_` 0x113 (`0x4E672E`), to the
+    /// province: its nationalism changes by `value`.
+    Nationalism { province: u32, value: f32 },
 }
 
 /// What waits in the scheduler's immediate FIFO.
@@ -1185,6 +1192,29 @@ impl Events {
                     );
                 }
             }
+            // 0x113 to province `which` (`0x716386`), queued: its
+            // nationalism (revolt.md §4.1).
+            "province_revoltrisk" => {
+                if let Some(province) = province(cmd.which_num(), world) {
+                    queue(
+                        self,
+                        Effect::Nationalism {
+                            province,
+                            value: v as f32,
+                        },
+                    );
+                }
+            }
+            // SpawnRebel at once, without rolls (`0x713C5E`, §3.6).
+            "revolt" => {
+                let Some(ctx) = self.ctx.clone() else {
+                    return false;
+                };
+                if let Some(p) = province(cmd.which_num(), world) {
+                    world.spawn_rebel(&ctx, p, rng);
+                    self.refresh(world);
+                }
+            }
             // At once (their tail is not classified, except `activate` /
             // `deactivate`, which are synchronous).
             _ => return world.apply_tech_command(c, &cmd.to_tech()),
@@ -1296,6 +1326,7 @@ impl Events {
                     world.destroy_stack(unit);
                 }
             }
+            Effect::Nationalism { province, value } => world.add_nationalism(province, value),
         }
     }
 
@@ -1495,7 +1526,7 @@ impl Events {
             world.change_control(p, &t, false);
         }
         if own {
-            world.set_owner(p, &t);
+            world.change_owner(p, &t);
         }
     }
 
@@ -1817,6 +1848,11 @@ impl Events {
                 // 0 / 0 compares as true on the FPU.
                 n == 0 || f64::from(lost) / f64::from(n) >= value * 0.01
             }
+            // `0x73C510`: the province's effective risk (`P+0x222`).
+            Trigger::RevoltRisk { province, value } => u32::try_from(*province)
+                .ok()
+                .filter(|p| world.owner.contains_key(p))
+                .is_some_and(|p| f64::from(world.revolt_risk(p)) >= *value),
             // `0x732750`: in play, whatever his country (§3).
             Trigger::Leader(id) if !world.leaders.is_empty() => world
                 .leaders
@@ -2179,6 +2215,40 @@ mod tests {
         assert_eq!(sim.world.countries["GER"].dissent, 0.0);
         assert_eq!(sim.world.flags.get("one"), Some(&1));
         assert_eq!(sim.world.countries["GER"].flags.get("l"), Some(&7));
+    }
+
+    /// `province_revoltrisk` changes the province's nationalism after the
+    /// action, within 0..=30; the trigger of that name reads the effective
+    /// risk.
+    #[test]
+    fn revolt_risk_command_and_trigger() {
+        let text = "event = { id = 1 country = GER date = { day = 2 month = january year = 1936 }
+                       action_a = {
+                         command = { type = province_revoltrisk which = 1 value = 50 }
+                         command = { type = province_revoltrisk which = 3 value = 7.5 }
+                         command = { type = province_revoltrisk which = 3 value = -2 }
+                         command = { type = province_revoltrisk which = 99 value = 5 }
+                       } }";
+        let (mut sim, _) = sim(text, 1);
+        sim.run_days(2);
+        assert_eq!(sim.world.nationalism(1), 30.0);
+        assert_eq!(sim.world.nationalism(3), 5.5);
+        assert!(sim_events(&sim).stats.commands_unmodelled.is_empty());
+
+        let mut e = Events::new(db(""));
+        let mut w = world();
+        w.province_risk.entry(2).or_default().risk = 3;
+        let mut rng = Rng::new(1);
+        let parse = |s: &str| {
+            let doc = dh_text::script::parse_str(s);
+            Trigger::And(Trigger::parse_block(&doc.root, &mut BTreeMap::new()))
+        };
+        let mut holds = |s: &str| e.eval(&parse(s), "GER", &w, &mut rng);
+        assert!(holds("province_revoltrisk = { province = 2 value = 3 }"));
+        assert!(!holds("province_revoltrisk = { province = 2 value = 3.5 }"));
+        assert!(holds("province_revoltrisk = { province = 1 value = 0 }"));
+        assert!(!holds("province_revoltrisk = { province = 99 value = 0 }"));
+        assert!(e.stats.triggers_unmodelled.is_empty());
     }
 
     #[test]

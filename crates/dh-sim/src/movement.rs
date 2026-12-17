@@ -100,6 +100,11 @@ pub struct ProvinceInfo {
     pub continent: u8,
     /// `Port Allowed` (the province's port flag `+0x46A`).
     pub port: bool,
+    /// On the continent Africa or in a region of
+    /// [`crate::revolt::RELIEF_REGIONS`] (`Continent`, `Region`): a
+    /// province outside its holder's national ones has 30 points less
+    /// revolt risk there.
+    pub revolt_relief: bool,
 }
 
 impl ProvinceInfo {
@@ -207,6 +212,8 @@ impl MoveContext {
             let terrain_name = f("terrain").unwrap_or("").to_ascii_lowercase();
             let terrain = match terrain_name.as_str() {
                 "clear" => terrain::PLAINS,
+                // `0x4EAAC6`: a lake is terrain 9, like a river.
+                "lake" => terrain::RIVER,
                 t => terrain::NAMES.iter().position(|n| *n == t).unwrap_or(11) as u8,
             };
             let army_pos = (num("army xpos").unwrap_or(0), num("army ypos").unwrap_or(0));
@@ -245,6 +252,10 @@ impl MoveContext {
                 rare_materials: amount("rare materials"),
                 continent,
                 port: num("port allowed").is_some_and(|v| v != 0),
+                revolt_relief: crate::revolt::revolt_relief(
+                    f("continent").unwrap_or(""),
+                    f("region").unwrap_or(""),
+                ),
             });
         }
 

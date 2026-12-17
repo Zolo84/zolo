@@ -293,6 +293,22 @@ pub struct World {
     pub messages: VecDeque<crate::diplomacy::Message>,
     /// The last ID given to a war or an alliance (`0x428EB0`).
     pub next_id: i64,
+    /// Nationalism and revolt risk by province ([`crate::revolt`]); a
+    /// province missing here has 0 in all four fields, as the game's
+    /// constructor leaves them.
+    pub province_risk: BTreeMap<u32, crate::revolt::ProvinceRisk>,
+    /// When each province last changed controller (`P+0x3CE`, set by
+    /// [`World::set_controller`]); missing for one that has not changed
+    /// since the scenario started (taken as long ago).
+    pub control_dates: BTreeMap<u32, GameDate>,
+    /// The game's country IDs (`C+6`) by tag, which time each country's
+    /// revolt rolls ([`World::country_id`]). The game takes them from a
+    /// table built into its executable (`0x8CA0D0`, filled by `0x4AB6B0`),
+    /// which no data file holds; empty unless supplied.
+    pub country_ids: BTreeMap<String, u32>,
+    /// Each province's manpower (`P+0x1F2`, `Province.csv`), recorded by
+    /// [`World::set_continents`]; 0 until then.
+    pub province_manpower: Vec<f32>,
 }
 
 /// A unit on the map and the country it belongs to.
@@ -385,6 +401,10 @@ impl World {
             revolt: dh_data::Revolt::default(),
             messages: VecDeque::new(),
             next_id: 0,
+            province_risk: BTreeMap::new(),
+            control_dates: BTreeMap::new(),
+            country_ids: BTreeMap::new(),
+            province_manpower: Vec::new(),
         }
     }
 
@@ -631,6 +651,9 @@ impl World {
             if let Some(vp) = p.points {
                 world.points.insert(p.id, vp);
             }
+            if let Some(n) = p.nationalism {
+                world.province_risk.entry(p.id).or_default().nationalism = n as f32;
+            }
             let slots = [(7, p.naval_base), (6, p.air_base)];
             for (b, level) in slots {
                 if let Some(x) = level {
@@ -811,8 +834,12 @@ impl World {
     }
 
     /// Whether `a` and `b` are on opposite sides of a war (`rec+0x20` as
-    /// `0x5883A0` builds it from the war list).
+    /// `0x5883A0` builds it from the war list); the rebels are at war
+    /// with every other country (`0x44B240`, land-movement.md §1.4).
     pub fn at_war(&self, a: &str, b: &str) -> bool {
+        if a != b && (a == crate::org::REBELS || b == crate::org::REBELS) {
+            return true;
+        }
         self.diplomacy.at_war(a, b)
     }
 

@@ -3,11 +3,12 @@
 //! then daily (`0x49A740`, `0x49AD70`).
 //!
 //! Technologies' `tc_mod` / `tc_occupied_mod` raise the TC modifiers.
-//! Ministers' production and `tc_mod` apply.
-//! Not modelled yet (their terms are 0 or 1): revolt risk and
-//! partisans, the undeployed pool, queued buildings, offensive supply,
-//! puppets, difficulty (0 at Normal) and the dissent penalty, which only
-//! human players pay.
+//! Ministers' production and `tc_mod` apply. A controlled province's
+//! effective revolt risk ([`crate::revolt`]) takes `risk %` of its IC and
+//! adds `risk · economy[22] · 0.01` to the load (partisans).
+//! Not modelled yet (their terms are 0 or 1): the undeployed pool, queued
+//! buildings, offensive supply, puppets, difficulty (0 at Normal) and the
+//! dissent penalty, which only human players pay.
 
 use crate::movement::MoveContext;
 use crate::{Rng, System, World};
@@ -47,15 +48,23 @@ impl World {
     /// at least 0. Rounded, it is `C+0x3954`, which sets the research
     /// slots ([`World::research_slots`]).
     pub fn base_ic(&self, ctx: &MoveContext, tag: &str) -> f32 {
+        self.ic_bases(ctx, tag).1
+    }
+
+    /// `B` and `B0` of `0x49A740`: the provinces' IC with and without what
+    /// their revolt risk takes (`x = −0.01 · risk · f` of each province's
+    /// IC `f`).
+    pub fn ic_bases(&self, ctx: &MoveContext, tag: &str) -> (f32, f32) {
         let p = &self.params;
         let Some(c) = self.countries.get(tag) else {
-            return 0.0;
+            return (0.0, 0.0);
         };
         let mut b = if self.rules.production {
             c.free_ic
         } else {
             0.0
         };
+        let mut b0 = b;
         for (&prov, ctrl) in &self.controller {
             if ctrl != tag {
                 continue;
@@ -69,16 +78,19 @@ impl World {
                 } + c.ministers.non_national_production;
                 f = if m < 0.0 { 0.0 } else { f * m };
             }
-            b += f;
+            b0 += f;
+            // `fild(risk) · f · −0.01f` (`0x49A868`).
+            let x = f64::from(self.revolt_risk(prov)) * f64::from(f) * f64::from(-0.01f32);
+            b = (f64::from(b) + (f64::from(f) + x)) as f32;
         }
-        b.max(0.0)
+        (b.max(0.0), b0.max(0.0))
     }
 
     /// Effective IC of `tag` (`0x49A740`): its [`World::base_ic`] times its
     /// IC modifiers, capped by what its energy, metal and rare materials
     /// can feed.
     pub fn effective_ic(&self, ctx: &MoveContext, tag: &str) -> i64 {
-        self.ic_from_base(tag, self.base_ic(ctx, tag))
+        self.ic_from_base(tag, self.ic_bases(ctx, tag).0)
     }
 
     fn ic_from_base(&self, tag: &str, b: f32) -> i64 {
@@ -155,6 +167,22 @@ impl World {
         }
     }
 
+    /// The supply load of partisans (`C+0x3980`, logistics.md B3.3): the
+    /// effective revolt risk of each province `tag` controls times
+    /// `economy[22] · 0.01`, summed in f32.
+    pub fn partisan_load(&self, tag: &str) -> f32 {
+        let k = f64::from(self.params.load_partisans);
+        let mut load = 0.0f32;
+        for (prov, ctrl) in &self.controller {
+            let risk = self.revolt_risk(*prov);
+            if ctrl == tag && risk != 0 {
+                let x = f64::from(risk) * k * f64::from(0.01f32);
+                load = (f64::from(load) + x) as f32;
+            }
+        }
+        load
+    }
+
     /// Transport capacity and supply load of `tag` (`0x49AD70`).
     pub fn transport(&self, ctx: &MoveContext, tag: &str) -> (i64, i64) {
         let p = &self.params;
@@ -181,16 +209,17 @@ impl World {
                 divisions += supplies * k;
             }
         }
-        let occupied = self
-            .controller
-            .iter()
-            .filter(|(prov, ctrl)| {
-                *ctrl == tag && self.owner.get(prov).map(String::as_str) != Some(tag)
-            })
-            .count() as f32
-            * p.load_occupied
-            / occupied_mod;
-        (fistp(tc), fistp(divisions + occupied))
+        let mut occupied = 0.0f32;
+        for (prov, ctrl) in &self.controller {
+            if ctrl == tag && self.owner.get(prov).map(String::as_str) != Some(tag) {
+                occupied += p.load_occupied;
+            }
+        }
+        let occupied = occupied / occupied_mod;
+        let partisans = self.partisan_load(tag);
+        // `+0x3980 + +0x3974 + +0x3978 …`, summed on the FPU.
+        let load = (f64::from(partisans) + f64::from(divisions) + f64::from(occupied)) as f32;
+        (fistp(tc), fistp(load))
     }
 
     /// Recomputes every country's IC, TC, load and national supply
@@ -198,9 +227,9 @@ impl World {
     pub fn update_logistics(&mut self, ctx: &MoveContext) {
         let tags: Vec<String> = self.countries.keys().cloned().collect();
         for tag in &tags {
-            let b = self.base_ic(ctx, tag);
+            let (b, b0) = self.ic_bases(ctx, tag);
             let ic = self.ic_from_base(tag, b);
-            let base = fistp(b);
+            let base = fistp(b0);
             let c = self.countries.get_mut(tag).unwrap();
             c.ic = ic;
             c.base_ic = base;

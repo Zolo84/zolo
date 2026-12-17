@@ -22,8 +22,13 @@ pub struct RevoltEntry {
     pub capital: Option<u32>,
     pub regular_id: Option<String>,
     pub intrinsic_gov_type: Option<String>,
-    /// `revolt = no` turns the tag's revolts off (not used here).
+    /// `revolt = no` turns the tag's revolts off (`S+0x56`: rebels never
+    /// make it a country).
     pub revolt: bool,
+    /// `date` and `expirydate` (`S+4`, `S+0xA`): rebels may make the tag a
+    /// country between them.
+    pub date: Option<crate::events::EventDate>,
+    pub expiry: Option<crate::events::EventDate>,
 }
 
 impl RevoltEntry {
@@ -46,6 +51,12 @@ impl RevoltEntry {
             regular_id: tag("regular_id"),
             intrinsic_gov_type: b.get_str("intrinsic_gov_type").map(str::to_owned),
             revolt: b.get_bool("revolt").unwrap_or(true),
+            date: b
+                .get_block("date")
+                .map(crate::events::EventDate::from_block),
+            expiry: b
+                .get_block("expirydate")
+                .map(crate::events::EventDate::from_block),
         }
     }
 }
@@ -97,6 +108,11 @@ mod tests {
         assert_eq!(slo.minimum, [478, 477, 490, 476]);
         assert_eq!((slo.extra.as_slice(), slo.capital), (&[499][..], Some(476)));
         assert!(slo.revolt && slo.regular_id.is_none());
+        assert_eq!(
+            slo.date.map(|d| (d.year, d.month, d.day)),
+            Some((1936, 0, 0))
+        );
+        assert!(slo.expiry.is_none());
         let ddr = r.get("DDR").unwrap();
         assert_eq!(ddr.regular_id.as_deref(), Some("GER"));
         assert_eq!(ddr.intrinsic_gov_type.as_deref(), Some("leninist"));

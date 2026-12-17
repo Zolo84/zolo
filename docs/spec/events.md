@@ -189,7 +189,9 @@ G := misc ai[24] (ваніль 85)
 | `build_division` (174) | елемент черги виробництва з найновішою моделлю; пропуск, якщо людських ресурсів менше, ніж на одну одиницю (units-events.md §1.3) |
 | `add_corps` (57) | порожній стек C (`value` land/naval/air) у провінції `where` без перевірок, генерал `when` (чужий переходить до C) (units-events.md §1.1) |
 | `remove_division` (32) | знищити дивізію за ID або за ім'ям (без регістру) країни `value`; спорожнілий стек — у черзі (units-events.md §1.5) |
-| `construct`, `capital`, `province_revoltrisk` | 🔎 |
+| `province_revoltrisk` | відкладена: націоналізм провінції `which` += value, межі 0..30 (revolt.md §4); тригер з тією ж назвою — ефективний ризик ≥ value |
+| `revolt` | негайна: дивізія повстанців у провінції `which` (revolt.md §6) |
+| `construct`, `capital` | 🔎 |
 
 19 типів команд без обробника (population, resistance, trade_resource тощо) нічого не роблять.
 
