@@ -249,8 +249,8 @@ pub fn division_oil_daily(strength: f32, max_strength: f32, fuel_consumption: f3
 pub struct SupplyCandidate {
     /// `0x523D80`: the stack is in supply.
     pub in_supply: bool,
-    /// Its province is in the front's set `+0xC8` (❓ which provinces).
-    pub excluded: bool,
+    /// It rests in the front's reserve (its id is in `Ф+0xC8`, §6).
+    pub in_reserve: bool,
     /// `0x4FD100`: one of its divisions already has offensive supply.
     pub already_supplied: bool,
     /// `0x51C2F0`.
@@ -282,7 +282,7 @@ pub fn select_offensive_supply(
     let (mut supplies, mut oil) = budget;
     let mut out = Vec::new();
     for (i, s) in stacks.iter().enumerate() {
-        if !s.in_supply || s.excluded || s.already_supplied {
+        if !s.in_supply || s.in_reserve || s.already_supplied {
             continue;
         }
         if s.ese > misc.max_ese
@@ -338,10 +338,11 @@ pub fn can_supply_offensively(list: &[ChosenStack], supplies: f32, oil: f32, day
 }
 
 /// The core's loop after the selection (`0x680FCC..0x681008`): drop stacks
-/// from the **front** of the list until [`can_supply_offensively`] passes.
+/// from the **end** of the list (its tail, `[list+8]`) until
+/// [`can_supply_offensively`] passes.
 pub fn trim_offensive_supply(list: &mut Vec<ChosenStack>, supplies: f32, oil: f32, days: f32) {
     while !can_supply_offensively(list, supplies, oil, days) {
-        list.remove(0);
+        list.pop();
     }
 }
 
@@ -351,7 +352,8 @@ pub struct RedeployTrip {
     /// The stack's commanding country (`0x5224F0`) has byte `+0x37A3` set
     /// (❓ what it is).
     pub country_flag: bool,
-    /// `0x49F780(C, stack, target)`: redeployment there is possible (🔎).
+    /// `0x49F780(K, stack, target)`, `K` the stack's commanding country:
+    /// redeployment there is possible (🔎).
     pub possible: bool,
     /// `0x5BC404`: the normal move's time in hours.
     pub hours: i32,
@@ -367,8 +369,9 @@ pub struct RedeployTrip {
     pub over_cap_ok: bool,
     /// The divisions' fuel use in combat or moving, `0x4FD380(1)` each.
     pub fuel: Vec<f32>,
-    /// `stack+0x22E` `vfunc+8` (❓); without it the fuel counts a quarter.
-    pub full_fuel: bool,
+    /// The stack's route (`+0x22E`) is empty; with a route the fuel counts
+    /// a quarter.
+    pub no_route: bool,
 }
 
 /// `0x6AC080`: does the front AI send a stack to `target` by strategic
@@ -408,7 +411,7 @@ pub fn use_strategic_redeployment(
         fuel = (f64::from(f) + f64::from(fuel)) as f32;
     }
     let mut f = f64::from(fuel);
-    if !trip.full_fuel {
+    if !trip.no_route {
         f *= 0.25;
     }
     let (e19, e17) = economy;
@@ -561,7 +564,8 @@ pub fn reserve_target(front_divisions: i32, reserve_prop: f32) -> i32 {
 /// `T − 1`.
 pub fn next_reserve_stack(map: &impl FrontMap, stacks: &[ReserveStack]) -> Option<usize> {
     let mut best = None;
-    let mut best_score = -50.0f64;
+    // The best score is kept in an f32 local (`fstp [ebp−0x30]`).
+    let mut best_score = -50.0f32;
     for (i, s) in stacks.iter().enumerate() {
         if s.province == 0 || s.busy || s.in_reserve {
             continue;
@@ -570,8 +574,8 @@ pub fn next_reserve_stack(map: &impl FrontMap, stacks: &[ReserveStack]) -> Optio
             continue;
         }
         let score = f64::from(s.org_deficit_percent) + 1.0;
-        if score > best_score && score > 20.0 {
-            best_score = score;
+        if score > f64::from(best_score) && score > 20.0 {
+            best_score = score as f32;
             best = Some(i);
         }
     }
@@ -819,7 +823,7 @@ mod tests {
     fn candidate(cost: f64) -> SupplyCandidate {
         SupplyCandidate {
             in_supply: true,
-            excluded: false,
+            in_reserve: false,
             already_supplied: false,
             ese: 0.5,
             org_loss_percent: 0.0,
@@ -835,7 +839,7 @@ mod tests {
         let m = OffensiveSupplyMisc::default();
         let mut v = vec![candidate(40.0); 8];
         v[0].in_supply = false;
-        v[1].excluded = true;
+        v[1].in_reserve = true;
         v[2].already_supplied = true;
         v[3].ese = 0.81;
         v[4].org_loss_percent = 20.5;
@@ -863,19 +867,19 @@ mod tests {
     }
 
     #[test]
-    fn the_country_trims_from_the_front() {
+    fn the_country_trims_from_the_end() {
         let stack = |daily: f32, eligible| ChosenStack {
             supplies: vec![DivisionUse { daily, ese: 1.0 }],
             oil: vec![],
             eligible,
         };
         // Costs 2·30·daily: 60, 120, 60 → 240 + 100 > 300.
-        let mut l = vec![stack(1.0, true), stack(2.0, true), stack(1.0, true)];
+        let mut l = vec![stack(2.0, true), stack(1.0, true), stack(1.0, true)];
         trim_offensive_supply(&mut l, 300.0, 1000.0, 30.0);
-        assert_eq!(l.len(), 2, "180 + 100 fits");
+        assert_eq!(l, [stack(2.0, true), stack(1.0, true)], "180 + 100 fits");
         let mut l = vec![stack(1.0, true), stack(1.0, false), stack(1.0, true)];
         trim_offensive_supply(&mut l, 1e6, 1e6, 30.0);
-        assert_eq!(l.len(), 1, "until the ineligible one is gone");
+        assert_eq!(l, [stack(1.0, true)], "until the ineligible one is gone");
         let mut l = vec![stack(10.0, true)];
         trim_offensive_supply(&mut l, 600.0, 1e6, 30.0);
         assert!(l.is_empty());
@@ -893,7 +897,7 @@ mod tests {
             redeploying: 0,
             over_cap_ok: false,
             fuel: vec![1.0, 1.0],
-            full_fuel: true,
+            no_route: true,
         }
     }
 
@@ -928,7 +932,7 @@ mod tests {
         // (60 + 41.7)·1.1 = 111.8 → still yes.
         assert!(go(&RedeployTrip {
             fuel: vec![10.0, 10.0],
-            full_fuel: false,
+            no_route: false,
             ..t.clone()
         }));
         // The cap: 0.25 · 100 − 24 = 1 < 2 divisions.
