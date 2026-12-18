@@ -1095,6 +1095,37 @@ pub fn place_free_stack(
     best.or_else(|| entries.first().filter(|e| e.passable).map(|_| 0))
 }
 
+/// §8.1: an attacking stack the front stops before weighing the battle —
+/// its divisions' mean `ORG / max ORG` is below 0.2 (the sum is kept in
+/// `f32`, the mean in x87).
+pub fn attacker_exhausted(org_shares: &[f32]) -> bool {
+    let sum = org_shares.iter().fold(0.0f32, |a, &q| a + q);
+    let mut q = f64::from(sum);
+    if !org_shares.is_empty() {
+        q /= org_shares.len() as f64;
+    }
+    q < f64::from(0.2f32)
+}
+
+/// §8.1 (`0x68538F..0x6853D6`): does the front call off its attack on an
+/// enemy province? The defence is first scaled by `1 − 0.1 · (n − 1)`,
+/// `n` the number of distinct provinces the attackers came from
+/// (`стек+0x240`; with none the factor is 1.1), stored as `f32`; the
+/// attack is called off when the odds are at most `withdraw_odds` (or NaN).
+pub fn call_off_attack(
+    front: &FrontAi,
+    attack: f32,
+    defence: f32,
+    directions: usize,
+    site: &OddsSite,
+) -> bool {
+    let k = 1.0 - f64::from((directions as i32 - 1) as f32) * f64::from(0.1f32);
+    let defence = (f64::from(defence) * k) as f32;
+    let odds = attack_odds(front, attack, defence, site);
+    // An unordered compare (NaN) also calls it off.
+    odds <= f64::from(front.withdraw_odds) || odds.is_nan()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1816,5 +1847,23 @@ mod tests {
         let mut blocked = full;
         blocked[0].passable = false;
         assert_eq!(place_free_stack(&blocked, &[], None, 3), None);
+    }
+
+    #[test]
+    fn current_attacks_are_called_off_at_poor_odds() {
+        assert!(attacker_exhausted(&[0.1, 0.25]));
+        assert!(!attacker_exhausted(&[0.2, 0.2]), "0.2 is not below 0.2");
+        assert!(attacker_exhausted(&[]), "no divisions: 0");
+        let f = FrontAi {
+            withdraw_odds: 1.0,
+            ..FrontAi::default()
+        };
+        let site = site(0, Weather::Clear);
+        // 10 vs 10 from one province: odds 1 ≤ 1 — called off.
+        assert!(call_off_attack(&f, 10.0, 10.0, 1, &site));
+        // From three provinces the defence counts 0.8: 1.25 > 1.
+        assert!(!call_off_attack(&f, 10.0, 10.0, 3, &site));
+        // From nowhere (n = 0) the defence grows by 10 %.
+        assert!(call_off_attack(&f, 10.5, 10.0, 0, &site));
     }
 }
