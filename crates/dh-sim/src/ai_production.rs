@@ -313,15 +313,15 @@ impl Choice<'_> {
         let m = self.military;
         let (mut land_t, mut air_t) = (0.0f32, 0.0f32);
         let (mut land_n, mut air_n) = (0i64, 0i64);
-        for x in 0..TYPE_SLOTS {
+        for (x, &n) in k.cnt.iter().enumerate().take(TYPE_SLOTS) {
             match t.class(x) {
                 Class::Land => {
                     land_t += m.division(x);
-                    land_n += i64::from(k.cnt[x]);
+                    land_n += i64::from(n);
                 }
                 Class::Air => {
                     air_t += m.division(x);
-                    air_n += i64::from(k.cnt[x]);
+                    air_n += i64::from(n);
                 }
                 Class::Naval => {}
             }
