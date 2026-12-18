@@ -821,6 +821,167 @@ pub fn reinforcement_need(share: f64, assigned: i32, own_free: i32, even: bool, 
     need
 }
 
+/// The misc values the strength estimate reads (`ai[34..37]`, combat).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StrengthMisc {
+    /// `ai[34] == 1.0`: blend ORG and STR as `O·S`, else `(3O + S)/4`.
+    pub product_blend: bool,
+    /// `ai[35] == 1.0`: times the commanding country's GDE.
+    pub use_gde: bool,
+    /// `ai[36]`, min ORG (2.0); `ai[37]`, min STR (0.0).
+    pub min_org: f32,
+    pub min_str: f32,
+    /// `combat[263]` CombatMode.
+    pub combat_mode: bool,
+    /// `combat[63]` experience (0.5), `combat[38]` dig-in (0.01),
+    /// `combat[86]` per leader skill point (0.05), `combat[23]` per land fort
+    /// level (−0.07).
+    pub experience: f32,
+    pub dig_in: f32,
+    pub leader_skill: f32,
+    pub fort: f32,
+}
+
+impl Default for StrengthMisc {
+    fn default() -> Self {
+        StrengthMisc {
+            product_blend: false,
+            use_gde: false,
+            min_org: 2.0,
+            min_str: 0.0,
+            combat_mode: false,
+            experience: 0.5,
+            dig_in: 0.01,
+            leader_skill: 0.05,
+            fort: -0.07,
+        }
+    }
+}
+
+/// One division as the estimate sees it, its stack and the province.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct StrengthInput {
+    pub org: f32,
+    pub str: f32,
+    pub experience: f32,
+    pub soft_attack: f32,
+    pub hard_attack: f32,
+    pub toughness: f32,
+    pub defensiveness: f32,
+    /// In a stack (`+0x6C ≠ 0`); with it: the stack's dig-in, whether its
+    /// division count is within its leader's command limit, the leader's
+    /// skill, Engineer trait, and the commanding country's GDE.
+    pub in_stack: bool,
+    pub dig_in: f32,
+    pub within_command_limit: bool,
+    pub leader_skill: f32,
+    pub engineer: bool,
+    pub gde: f32,
+    /// The province (`prov_id > 0`) and not Ocean/River terrain: the
+    /// division's ATT_/DEF_ modifiers for its weather and terrain (none
+    /// for weather/terrain without a row).
+    pub on_land: bool,
+    pub weather_mod: Option<f32>,
+    pub terrain_mod: Option<f32>,
+    /// Land fort size there, ATT_FORT, the controller's fort factor
+    /// (`country[1]`, 1.0).
+    pub land_fort: f32,
+    pub att_fort: f32,
+    pub country_fort: f32,
+    /// ATT_RIVER.
+    pub att_river: f32,
+}
+
+/// `0x500360` (vtable slot `+0x2C` of a land division): the front AI's
+/// estimate of a division's combat strength, attacking or defending, with
+/// or without "effective ORG" (`eff_org`), across a river or not.
+pub fn division_strength(
+    d: &StrengthInput,
+    att: bool,
+    eff_org: bool,
+    river: bool,
+    m: &StrengthMisc,
+) -> f32 {
+    let f = f64::from;
+    let mut o = f(d.org);
+    if eff_org {
+        if o <= f(m.min_org) {
+            return 0.0;
+        }
+        let k: f32 = if o < 5.0 {
+            0.02
+        } else if o < 10.0 {
+            0.04
+        } else if o < 15.0 {
+            0.08
+        } else if o < 20.0 {
+            1.0 / 7.0
+        } else if o < 25.0 {
+            2.0 / 9.0
+        } else if o < 30.0 {
+            0.5
+        } else if o < 35.0 {
+            2.0 / 3.0
+        } else {
+            1.0
+        };
+        o *= f(k);
+    }
+    let hundredth = f(0.01f32);
+    let o = o * hundredth;
+    let st = f(d.str) * hundredth;
+    if st <= f(m.min_str) * hundredth {
+        return 0.0;
+    }
+    let b = if m.product_blend {
+        o * st
+    } else {
+        (o * 3.0 + st) * 0.25
+    };
+    let a = (f(d.soft_attack) * 2.0 + f(d.hard_attack)) * f(1.0f32 / 3.0);
+    let x = f(if att { d.toughness } else { d.defensiveness });
+    let mut v = if m.combat_mode {
+        let c = ((100.0 - x) / 100.0).max(hundredth);
+        (c * a * b) as f32
+    } else {
+        ((x + a) * b) as f32
+    };
+    let mut mm = (f(d.experience) * f(m.experience) * hundredth + 1.0) as f32;
+    let mul = |mm: f32, k: f64| (f(mm) * (1.0 + k)) as f32;
+    if d.in_stack && !att {
+        mm = mul(mm, f(d.dig_in) * f(m.dig_in));
+    }
+    if d.in_stack && d.within_command_limit {
+        mm = mul(mm, f(d.leader_skill) * f(m.leader_skill));
+    }
+    if d.on_land {
+        if let Some(w) = d.weather_mod {
+            mm = mul(mm, f(w));
+        }
+        if let Some(t) = d.terrain_mod {
+            mm = mul(mm, f(t));
+        }
+        if d.land_fort > 0.0 && att {
+            let t = f(d.land_fort) * f(m.fort) * (1.0 - f(d.att_fort)) * f(d.country_fort);
+            mm = mul(mm, t.clamp(f(-0.99f32), 0.0));
+        }
+    }
+    if river {
+        let mut r = f(d.att_river);
+        if d.engineer {
+            r += f(0.2f32);
+        }
+        mm = mul(mm, r.min(0.0));
+    }
+    if m.use_gde && d.in_stack {
+        v = (f(v) * f(d.gde)) as f32;
+    }
+    if mm < -0.99 {
+        mm = -0.99;
+    }
+    mm * v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1432,6 +1593,61 @@ mod tests {
             reinforcement_need(0.9, 20, 100, false, 24),
             4,
             "capped at 24"
+        );
+    }
+
+    #[test]
+    fn division_strength_vanilla() {
+        let m = StrengthMisc::default();
+        let d = StrengthInput {
+            org: 60.0,
+            str: 100.0,
+            soft_attack: 6.0,
+            hard_attack: 3.0,
+            toughness: 4.0,
+            defensiveness: 8.0,
+            ..StrengthInput::default()
+        };
+        // (3·0.6 + 1)/4 = 0.7; A = 5; defending: 0.7 · (8 + 5) = 9.1.
+        assert!((division_strength(&d, false, true, false, &m) - 9.1).abs() < 1e-5);
+        // attacking: 0.7 · (4 + 5) = 6.3.
+        assert!((division_strength(&d, true, true, false, &m) - 6.3).abs() < 1e-5);
+        // ORG 2 is at the minimum (≤): nothing; without eff_org it counts.
+        let low = StrengthInput { org: 2.0, ..d };
+        assert_eq!(division_strength(&low, true, true, false, &m), 0.0);
+        assert!(division_strength(&low, true, false, false, &m) > 0.0);
+        // ORG 4.99 → 4.99 · 0.02; ORG 34.9 vs 35: the scale jumps.
+        let a = division_strength(&StrengthInput { org: 34.9, ..d }, true, true, false, &m);
+        let b = division_strength(&StrengthInput { org: 35.0, ..d }, true, true, false, &m);
+        assert!(a < b);
+        // Experience 20 → ×1.1; across a river with ATT_RIVER −0.5 → ×0.5.
+        let e = StrengthInput {
+            experience: 20.0,
+            att_river: -0.5,
+            ..d
+        };
+        let base = division_strength(&d, true, true, false, &m);
+        let r = division_strength(&e, true, true, true, &m);
+        assert!((r - base * 1.1 * 0.5).abs() < 1e-4);
+        // An engineer removes up to 0.2 of it; a positive one is cut to 0.
+        let g = StrengthInput {
+            att_river: 0.1,
+            engineer: true,
+            ..d
+        };
+        assert_eq!(division_strength(&g, true, true, true, &m), base);
+        // Attacking a level-5 fort: 1 − 0.35.
+        let f = StrengthInput {
+            on_land: true,
+            land_fort: 5.0,
+            country_fort: 1.0,
+            ..d
+        };
+        assert!((division_strength(&f, true, true, false, &m) - base * 0.65).abs() < 1e-4);
+        assert_eq!(
+            division_strength(&f, false, true, false, &m),
+            division_strength(&d, false, true, false, &m),
+            "the fort does not help the defender here"
         );
     }
 }
