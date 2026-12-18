@@ -16,8 +16,10 @@
 //!    ([`Country::undeployed`]) without organisation, convoys to its
 //!    transports or escorts, and the next unit of the series waits for
 //!    manpower and builds faster by the gearing bonus; an item whose series
-//!    is done leaves the queue (and the AI deploys its ships, aircraft and
-//!    brigades at once: [`World::deploy_requests`], [`crate::deploy`]).
+//!    is done leaves the queue (and the AI's economy agent runs at once:
+//!    it sets the sliders, deploys its ships, aircraft and brigades and
+//!    plans production; [`World::deploy_requests`],
+//!    [`crate::ai_production`]).
 //!
 //! Every hour ([`World::production_hour`], `0x483D70`; at 00:00 after the
 //! day's production) the undeployed pool and the divisions being built
@@ -49,10 +51,11 @@
 //! building fits a province (`0x49FA30`: any province the country controls
 //! does) and the AI's random choice of another province (the capital or the
 //! first controlled province here); reserved resources in the resource
-//! limit (0); adding to and reordering the queue (the AI's production
-//! planner; [`World::add_production`] queues an order without the
+//! limit (0); [`World::add_production`] queues an order without the
 //! infrastructure time penalty, which the next hourly recomputation would
-//! remove anyway, and without merging buildings).
+//! remove anyway, and without merging buildings. The AI's orders come from
+//! its production planner ([`crate::ai_production`]), which moves land
+//! series to the front with [`World::move_production`].
 //!
 //! The game computes on the x87 at double precision and rounds to single
 //! precision where it stores; the code does the same.
@@ -608,8 +611,21 @@ impl World {
     /// (not waiting for manpower, some progress) needs its model's supply
     /// consumption, half of it for naval types.
     pub fn production_hour(&mut self, units: &UnitDb, tag: &str) {
-        let Some(c) = self.countries.get(tag) else {
+        if !self.countries.contains_key(tag) {
             return;
+        }
+        for x in self.production_supply_draws(units, tag) {
+            self.draw_supplies(tag, x, true);
+        }
+        self.update_queue_costs(units, tag);
+    }
+
+    /// The daily supplies the undeployed pool and the divisions being built
+    /// of `tag` need ([`World::production_hour`] draws a 24th of each every
+    /// hour).
+    pub fn production_supply_draws(&self, units: &UnitDb, tag: &str) -> Vec<f32> {
+        let Some(c) = self.countries.get(tag) else {
+            return Vec::new();
         };
         let p = &self.params;
         let consumption = f64::from(c.ministers.supply_consumption);
@@ -651,10 +667,7 @@ impl World {
                 x
             });
         }
-        for x in draws {
-            self.draw_supplies(tag, x, true);
-        }
-        self.update_queue_costs(units, tag);
+        draws
     }
 
     /// The gearing bonus cap of `tag` (`MODIFIER_GEARING_BONUS −
@@ -681,6 +694,31 @@ impl World {
             item.halted = true;
         }
         c.production.push(item);
+    }
+
+    /// Moves item `i` of the queue of `tag` (message 0x183, `0x47B960`):
+    /// 999 to the front (`0x49A400`), −999 to the end (`0x49A450`), 1 one
+    /// place up, −1 one place down; any other code does nothing.
+    pub fn move_production(&mut self, tag: &str, i: usize, code: i32) {
+        let Some(q) = self.countries.get_mut(tag).map(|c| &mut c.production) else {
+            return;
+        };
+        if i >= q.len() {
+            return;
+        }
+        match code {
+            999 => {
+                let item = q.remove(i);
+                q.insert(0, item);
+            }
+            -999 => {
+                let item = q.remove(i);
+                q.push(item);
+            }
+            1 if i > 0 => q.swap(i, i - 1),
+            -1 if i + 1 < q.len() => q.swap(i, i + 1),
+            _ => {}
+        }
     }
 
     fn take_queue(&mut self, tag: &str) -> Vec<QueueItem> {

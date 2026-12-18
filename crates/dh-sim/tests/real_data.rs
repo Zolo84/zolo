@@ -2265,7 +2265,10 @@ fn graf_spee_deploys_at_wilhelmshaven_the_day_it_is_done() {
     let mut sim = Simulation::new(world, 1);
     sim.add_system(economy);
     sim.add_system(Logistics::new(ctx.clone()));
-    sim.add_system(Deployment::new(ctx.clone()));
+    // Only the scenario's queue: the economy agent deploys, plans nothing.
+    let mut deployment = Deployment::new(ctx.clone());
+    deployment.planner = false;
+    sim.add_system(deployment);
     sim.run_days(5);
     assert_eq!(sim.world.units[fleet].unit.divisions.len(), ships);
     sim.run_days(1);
@@ -2665,4 +2668,274 @@ fn german_occupation_of_a_polish_province() {
         dh_text::script::parse_str("mission = { type = anti_partisan_duty }").root;
     world.update_revolt_risk(&ctx, 303);
     assert_eq!(world.revolt_risk(303), 14);
+}
+
+/// Germany 1936 with its full economy and the AI's economy agent
+/// (`docs/spec/ai-production.md` §4).
+fn germany_1936_planner(seed: u64) -> Option<(Arc<MoveContext>, Simulation)> {
+    use dh_sim::{Deployment, Economy, Logistics};
+    let (ctx, scenario) = load()?;
+    let ctx = Arc::new(ctx);
+    let vfs = game_vfs().unwrap();
+    let (mut world, _) = World::from_scenario(&scenario);
+    world.load_misc(&vfs).unwrap();
+    world.load_policies(&vfs).unwrap();
+    world.load_techs(&vfs);
+    world.load_ministers(&vfs, &ctx.units);
+    world.load_production_costs(&vfs);
+    world.load_production(&scenario, &ctx.units);
+    world.set_continents(&ctx);
+    let warnings = world.load_ai_files(&vfs, Some(&scenario));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let difficulty = dh_data::Difficulty::load(&vfs).unwrap();
+    let mut economy = Economy::new(ctx.clone());
+    economy.difficulty = difficulty.clone();
+    economy.ai_sliders = false;
+    let mut deployment = Deployment::new(ctx.clone());
+    deployment.difficulty = difficulty;
+    let mut sim = Simulation::new(world, seed);
+    sim.add_system(economy);
+    sim.add_system(Logistics::new(ctx.clone()));
+    sim.add_system(deployment);
+    Some((ctx, sim))
+}
+
+/// Germany's 1936 economy agent (`docs/spec/ai-production.md` §4): its
+/// file is `GER_1936.ai`; the agent first runs on day 1 (1936-01-02):
+/// before the warm-up of `trade[2]` = 2 days it orders no division, and the
+/// building budget `135 · (P + 0.05) · 0.02` (below 2.5, so no factory)
+/// takes one anti-aircraft series of 3 IC a day in one of the 17
+/// `AA_provs` below level 4, then stops; the production slider is cut to
+/// the queue's 11.8 IC. On day 2 (warm-up over) it orders divisions until
+/// the queue asks for `135 · P`: two interceptors (model 1, 150 days each,
+/// 292 for the two, 11 IC a day), two more, then garrisons (60 days, 5 IC,
+/// one at a time, `ai[4]`) with a brigade drawn from artillery, anti-tank,
+/// anti-air, police or engineers.
+#[test]
+fn germany_1936_ai_production() {
+    use dh_data::production::Build;
+    let Some((ctx, mut sim)) = germany_1936_planner(1) else {
+        return;
+    };
+    let ger = &sim.world.countries["GER"];
+    assert_eq!(ger.ai_file, "GER_1936.ai");
+    assert_eq!(ger.ai.construction.aa.provinces.len(), 17);
+    assert!(ger.allowed_buildings[4] && !ger.allowed_buildings[8]);
+    assert_eq!(ger.unit_types.get("interceptor"), Some(&true));
+    assert_eq!(ger.unit_types.get("multi_role"), None);
+    let dissent = dh_data::Difficulty::load(&game_vfs().unwrap())
+        .unwrap()
+        .modifier("DISSENT", dh_data::difficulty::NORMAL, false, None);
+    // The production share the agent's slider step gives (economy.md
+    // §7.4 with the engine's estimates of the troops' supply need).
+    let share = |w: &World| {
+        let mut w = w.clone();
+        w.ai_slider_step(&ctx, "GER", dissent)
+    };
+    sim.run_days(1);
+    let ger = &sim.world.countries["GER"];
+    assert_eq!(ger.ic, 135);
+    let q = &ger.production;
+    assert_eq!(q.len(), 4, "{q:#?}");
+    let aa = &q[3];
+    assert_eq!((aa.build.clone(), aa.ic), (Build::Building(4), 3.0));
+    let level = sim.world.building_level(aa.location, 4);
+    assert!(ger
+        .ai
+        .construction
+        .aa
+        .provinces
+        .contains(&i64::from(aa.location)));
+    assert_eq!(f64::from(level) + f64::from(aa.size), 4.0);
+    assert!(!ger.ai_agent.units);
+    let need = 5.6f32 + 1.6 + 1.6 + 3.0;
+    assert!((ger.sliders.production - need / 135.0).abs() < 1e-6);
+    let p1 = share(&sim.world);
+    eprintln!(
+        "day 1: P = {:.4} (supplies {:.4}, stock {:.0} of {:.0} desired), AA in {} × {}",
+        p1.production,
+        sim.world.countries["GER"].sliders.supplies,
+        p1.stock,
+        p1.desired,
+        aa.location,
+        aa.size
+    );
+    assert!(p1.production <= 0.876, "no factory below 0.876");
+
+    sim.run_days(1);
+    let ger = &sim.world.countries["GER"];
+    assert!(ger.ai_agent.units);
+    let p2 = ger.sliders.production;
+    let orders: Vec<(String, i32, f32, i32, Option<String>)> = ger.production[4..]
+        .iter()
+        .map(|i| match &i.build {
+            Build::Division { kind, brigades, .. } => (
+                kind.clone(),
+                i.size,
+                i.ic,
+                i.days,
+                brigades[0].as_ref().map(|b| b.kind.clone()),
+            ),
+            b => (format!("{b:?}"), i.size, i.ic, i.days, None),
+        })
+        .collect();
+    let queue: f32 = ger.production.iter().map(|i| i.ic).sum();
+    eprintln!("day 2: P = {p2:.4}, queue {queue:.1} IC a day; orders {orders:?}");
+    let first: Vec<(&str, i32, f32, i32)> = orders
+        .iter()
+        .take(3)
+        .map(|o| (o.0.as_str(), o.1, o.2, o.3))
+        .collect();
+    assert_eq!(
+        first,
+        [
+            ("interceptor", 2, 11.0, 150),
+            ("interceptor", 2, 11.0, 150),
+            ("garrison", 1, 5.0, 60)
+        ]
+    );
+    assert!(orders.iter().filter(|o| o.0 == "garrison").all(|o| o.1 == 1
+        && o.4.as_deref().is_none_or(|b| {
+            ["artillery", "anti_tank", "anti_air", "police", "engineer"].contains(&b)
+        })));
+    // It stopped once the queue asked for 135 · P, the last order past it.
+    let last = orders.last().unwrap().2;
+    assert!(queue >= 135.0 * p2 && queue - last < 135.0 * p2 + 1e-3);
+}
+
+/// A year of 1936 with the AI's economy agents planning production for
+/// every country (events, the daily economy, IC and logistics, deployment,
+/// revolts and reinforcement): no panic; what the AI built and ordered by
+/// type, and what is not modelled.
+#[test]
+fn a_year_of_1936_ai_production() {
+    use dh_data::production::{Build, BUILDINGS};
+    use std::collections::BTreeMap;
+    let Some(vfs) = game_vfs() else {
+        return;
+    };
+    let (ctx, scenario) = load().unwrap();
+    let ctx = Arc::new(ctx);
+    let (mut world, _) = World::from_scenario(&scenario);
+    world.load_misc(&vfs).unwrap();
+    world.load_policies(&vfs).unwrap();
+    world.load_techs(&vfs);
+    world.load_ministers(&vfs, &ctx.units);
+    world.load_leaders(&vfs).unwrap();
+    world.load_revolt(&vfs);
+    world.set_continents(&ctx);
+    world.load_production_costs(&vfs);
+    world.load_production(&scenario, &ctx.units);
+    let warnings = world.load_ai_files(&vfs, Some(&scenario));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut files: BTreeMap<&str, usize> = BTreeMap::new();
+    for c in world.countries.values() {
+        let f = c.ai_file.as_str();
+        let kind =
+            if f.eq_ignore_ascii_case("default.ai") || f.eq_ignore_ascii_case("minor_default.ai") {
+                f
+            } else {
+                "own file"
+            };
+        *files.entry(kind).or_default() += 1;
+    }
+    eprintln!("AI files at the start: {files:?}");
+    let mut warnings = Vec::new();
+    let db = Arc::new(dh_data::EventDb::load(&vfs, &scenario.root, &mut warnings));
+    let difficulty = dh_data::Difficulty::load(&vfs).unwrap();
+    let mut sim = Simulation::new(world, 0x1936);
+    let mut events = dh_sim::Events::new(db);
+    events.ctx = Some(ctx.clone());
+    events.start(&sim.world, &mut sim.rng);
+    sim.add_system(events);
+    let mut economy = dh_sim::Economy::new(ctx.clone());
+    economy.difficulty = difficulty.clone();
+    economy.ai_sliders = false;
+    sim.add_system(economy);
+    let mut deployment = dh_sim::Deployment::new(ctx.clone());
+    deployment.difficulty = difficulty;
+    sim.add_system(deployment);
+    sim.add_system(dh_sim::Revolts::new(ctx.clone()));
+    sim.add_system(dh_sim::Logistics::new(ctx.clone()));
+    sim.add_system(dh_sim::Reinforce::new(ctx.clone()));
+    let start = sim.world.clone();
+    sim.run_days(365);
+    let w = &sim.world;
+
+    // Divisions by type on the map and in the pools, then and now.
+    let divisions = |w: &World| {
+        let mut m: BTreeMap<String, i64> = BTreeMap::new();
+        for u in &w.units {
+            for d in &u.unit.divisions {
+                *m.entry(d.kind.clone()).or_default() += 1;
+            }
+        }
+        for c in w.countries.values() {
+            for u in &c.undeployed {
+                if let dh_sim::Undeployed::Division(d) = u {
+                    *m.entry(d.kind.clone()).or_default() += 1;
+                }
+            }
+        }
+        m
+    };
+    let (then, now) = (divisions(&start), divisions(w));
+    let built: BTreeMap<&String, i64> = now
+        .iter()
+        .map(|(k, n)| (k, n - then.get(k).copied().unwrap_or(0)))
+        .filter(|(_, n)| *n != 0)
+        .collect();
+    let mut buildings: BTreeMap<&str, f64> = BTreeMap::new();
+    for levels in w.buildings_built.values() {
+        for (b, x) in levels.iter().enumerate() {
+            if *x > 0.0 {
+                *buildings.entry(BUILDINGS[b]).or_default() += f64::from(*x);
+            }
+        }
+    }
+    let mut queued: BTreeMap<String, i64> = BTreeMap::new();
+    for c in w.countries.values() {
+        for i in &c.production {
+            let k = match &i.build {
+                Build::Division { kind, .. } => kind.clone(),
+                Build::Brigade { kind, .. } => format!("brigade {kind}"),
+                Build::Building(b) => BUILDINGS[*b].to_owned(),
+                Build::Convoy(t) => format!("convoy {t}"),
+            };
+            *queued.entry(k).or_default() += i64::from(i.size - i.done);
+        }
+    }
+    let mut ger: BTreeMap<&String, i64> = BTreeMap::new();
+    for u in w.units_of("GER") {
+        for d in &u.unit.divisions {
+            *ger.entry(&d.kind).or_default() += 1;
+        }
+    }
+    eprintln!("divisions gained over the year by type: {built:?}");
+    eprintln!("building levels built: {buildings:?}");
+    eprintln!("still in the queues (units): {queued:?}");
+    eprintln!(
+        "Germany's divisions at the end: {ger:?}; sliders {:?}",
+        w.countries["GER"].sliders
+    );
+    let e = sim.system::<dh_sim::Events>().unwrap();
+    eprintln!(
+        "{} firings; unmodelled commands: {:?}",
+        e.stats.fired, e.stats.commands_unmodelled
+    );
+    let switched: Vec<(&String, &String)> = w
+        .countries
+        .iter()
+        .filter(|(t, c)| {
+            start
+                .countries
+                .get(*t)
+                .is_some_and(|s| s.ai_file != c.ai_file)
+        })
+        .map(|(t, c)| (t, &c.ai_file))
+        .collect();
+    eprintln!("AI files switched by events: {switched:?}");
+    assert!(!e.stats.commands_unmodelled.contains_key("ai"));
+    assert!(built.values().sum::<i64>() > 0);
+    assert!(!buildings.is_empty());
 }

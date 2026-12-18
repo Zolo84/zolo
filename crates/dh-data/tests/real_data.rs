@@ -374,3 +374,58 @@ fn scenario_1936_events() {
     assert_eq!(uk.country.as_deref(), Some("ENG"));
     assert!(uk.persistent && !uk.date.is_set());
 }
+
+/// Every vanilla AI file (`ai/**/*.ai`: 283 at the top, 261 in `switch`,
+/// 18 in `GlobalWar`, 4 in `AI_1945`) parses without errors and without a
+/// key that would end the reading (`re/ai-production` §1.4); none says
+/// `switch = yes`. Germany in 1936 gets `ger_1936.ai` (as `GER_1936.ai`),
+/// whose `military` shares add up to 100 as written.
+#[test]
+fn vanilla_ai_files() {
+    use dh_data::ai::{division_index, AiFile, AiLibrary, BuildMode};
+    let Some(vfs) = vfs() else { return };
+    let mut warnings = Vec::new();
+    let lib = AiLibrary::load(&vfs, false, &mut warnings);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let names: Vec<&str> = lib.names().filter(|n| n.ends_with(".ai")).collect();
+    let top = names.iter().filter(|n| !n.contains('/')).count();
+    let switch = names.iter().filter(|n| n.starts_with("switch/")).count();
+    assert_eq!((top, switch), (283, 261));
+    let mut unknown = Vec::new();
+    for n in &names {
+        let mut ai = AiFile::default();
+        let applied = ai.apply(lib.get(n).unwrap());
+        if !applied.unknown.is_empty() {
+            unknown.push((n.to_string(), applied.unknown));
+        }
+        assert!(!ai.switch, "{n}");
+    }
+    eprintln!("AI files with unknown keys: {unknown:?}");
+    assert!(unknown.is_empty(), "{unknown:?}");
+    assert_eq!(lib.choose("GER", 1936, Some(3)), "GER_1936.ai");
+    assert_eq!(lib.choose("GER", 1938, Some(3)), "GER_1936.ai");
+    assert_eq!(lib.choose("GER", 1940, Some(3)), "GER_1939.ai");
+    let ger = AiFile::from_root(lib.get("GER_1936.ai").unwrap());
+    let m = &ger.military;
+    assert_eq!(m.divisions.iter().sum::<f32>(), 100.0);
+    let d = |k: &str| m.division(division_index(k).unwrap());
+    assert_eq!(
+        (d("infantry"), d("garrison"), d("transport")),
+        (40.0, 9.0, 2.0)
+    );
+    assert_eq!(
+        (m.max_batch_peace, m.max_batch_war, m.max_batch_home_front),
+        (360, 180, 180)
+    );
+    let k = &ger.construction;
+    assert_eq!(
+        (k.max_factor, k.aa.mode, k.aa.max_level),
+        (0.02, BuildMode::Yes, 4)
+    );
+    assert_eq!(k.aa.provinces.len(), 17);
+    assert_eq!(
+        (k.force_ic_until, k.ic_end_year, k.ic_at_war),
+        (1935, 1941, false)
+    );
+    assert_eq!(ger.technology.weights[0], 6.0);
+}

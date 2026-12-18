@@ -25,7 +25,7 @@ pub mod unitdb;
 pub mod units;
 pub mod weather;
 
-pub use ai::TechAi;
+pub use ai::{AiFile, AiLibrary, TechAi};
 pub use date::GameDate;
 pub use dh_vfs::Vfs;
 pub use difficulty::Difficulty;
@@ -44,7 +44,7 @@ pub use scenario::{CountrySetup, ProvinceSetup, Rules, Scenario, ScenarioInfo, S
 pub use settings::{open_install, Settings};
 pub use teams::{TechTeam, TechTeams};
 pub use tech::Techs;
-pub use unitdb::{DivisionStats, UnitDb};
+pub use unitdb::{DivisionStats, DivisionType, UnitDb};
 pub use units::{Branch, Brigade, Division, TypeId, Unit};
 pub use weather::{Climate, Weather, WeatherSetup};
 

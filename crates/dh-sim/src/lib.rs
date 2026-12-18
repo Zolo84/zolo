@@ -5,6 +5,8 @@
 //! added as [`System`]s as they are reverse engineered, so each one can be
 //! tested in isolation against recorded behaviour of the original game.
 
+pub mod ai_files;
+pub mod ai_production;
 pub mod attrition;
 pub mod battle;
 pub mod cabinet;

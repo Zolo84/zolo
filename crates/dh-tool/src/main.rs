@@ -455,20 +455,12 @@ fn march(args: &Args) -> Result<(), String> {
     world.load_production_costs(&vfs);
     // After the policies, misc and costs: the queue's days depend on them.
     world.load_production(&scenario, &ctx.units);
-    // Research: the teams, and the AI files the scenario names.
+    // The countries' AI files (the research AI reads their `technology`).
+    world.load_ai_files(&vfs, Some(&scenario));
     let mut research = dh_sim::Research::new(
         techs,
         std::sync::Arc::new(dh_data::TechTeams::load(&vfs, &mut warnings)),
     );
-    for c in &scenario.countries {
-        if let Some(Ok(ai)) = c
-            .raw
-            .get_str("ai")
-            .map(|f| dh_data::TechAi::load(&vfs, f, &mut warnings))
-        {
-            research.ai.insert(c.tag.clone(), ai);
-        }
-    }
     if let Some(enemy) = args.options.get("war") {
         let owner = world
             .units
@@ -511,10 +503,15 @@ fn march(args: &Args) -> Result<(), String> {
     sim.add_system(events);
     let mut economy = dh_sim::Economy::new(ctx.clone());
     economy.difficulty = dh_data::Difficulty::load(&vfs).unwrap_or_default();
+    // The AI's economy agents set the sliders (Deployment).
+    economy.ai_sliders = false;
     research.difficulty = economy.difficulty.clone();
+    // The AI's economy agents plan production and put what production and
+    // events add to the pools on the map.
+    let mut deployment = dh_sim::Deployment::new(ctx.clone());
+    deployment.difficulty = economy.difficulty.clone();
     sim.add_system(economy);
-    // The AI puts what production and events add to the pools on the map.
-    sim.add_system(dh_sim::Deployment::new(ctx.clone()));
+    sim.add_system(deployment);
     // The provinces' revolt risk, before the IC and TC that read it.
     sim.add_system(dh_sim::Revolts::new(ctx.clone()));
     sim.add_system(dh_sim::Logistics::new(ctx.clone()));

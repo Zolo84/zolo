@@ -279,6 +279,43 @@ pub struct Params {
     /// DoW by Axis/Allies and both alliances are at war?": exactly 1
     /// (REQ_SETUP_WAR, `0x5B3C6A`).
     pub factions_join_attacked: f32, // diplomacy[12]
+
+    // The AI's economy and production planner (`re/ai-production` §1.7,
+    // economy.md §0.3).
+    /// Overproduction of supplies below the desired stockpile (share of
+    /// the need), its factor at war, and the stockpile (in days of all the
+    /// IC on supplies) above which none are produced.
+    pub ai_supply_overproduce: f32, // ai[1]
+    pub ai_supply_overproduce_war: f32, // ai[2]
+    pub ai_supply_max_days: f32,        // ai[3]
+    /// Largest series of garrisons and militia (`0x877614`).
+    pub ai_garrison_series: i32, // ai[4]
+    /// IC below which air and naval units come one at a time
+    /// (`0x877618`).
+    pub ai_serial_min_ic: i32, // ai[5]
+    /// At war no new units while the manpower pool is below this times the
+    /// reinforcements' manpower need (`0xDC18BC`; 0 off).
+    pub ai_war_reinforce_manpower: f32, // ai[6]
+    /// No new units while the pool holds less manpower (`0x87761C`).
+    pub ai_min_manpower: f32, // ai[7]
+    /// No new units while the troops' supplies take more than this share
+    /// of the IC (`0x8775E0`; 1 off, and below 0 or above 1 read as 1).
+    pub ai_supply_ic_share: f32, // ai[8]
+    /// Military strength per IC above which no units are started at peace
+    /// and at war (`0x8775F4`, `0x8775F8`; −1 off), and the major
+    /// countries' factor on both (`0x8775FC`).
+    pub ai_strength_peace: f32, // ai[9]
+    pub ai_strength_war: f32,           // ai[10]
+    pub ai_strength_major: f32,         // ai[11]
+    /// Days after a start or load before trades, and the AI's new units,
+    /// may begin (`0x7820D6`: the warm-up flag `[0xDC1500]`).
+    pub trade_start_delay: i32, // trade[2]
+    /// Desired and critical supply stockpiles, in days of the troops'
+    /// need (`0x46F4C0`, 🔎).
+    pub desired_supply_days: f32, // trade[6]
+    pub critical_supply_days: f32,      // trade[7]
+    /// "Load AI files from Moddir only" (`[0xDC191B]`).
+    pub ai_files_moddir_only: bool, // mod[40]
 }
 
 impl Default for Params {
@@ -437,6 +474,21 @@ impl Default for Params {
             minister_value_replacing: 1.0,
             puppets_of_puppets: 0.0,
             factions_join_attacked: 1.0,
+            ai_supply_overproduce: 0.2,
+            ai_supply_overproduce_war: 2.0,
+            ai_supply_max_days: 7.0,
+            ai_garrison_series: 1,
+            ai_serial_min_ic: 40,
+            ai_war_reinforce_manpower: 0.0,
+            ai_min_manpower: 5.0,
+            ai_supply_ic_share: 1.0,
+            ai_strength_peace: -1.0,
+            ai_strength_war: -1.0,
+            ai_strength_major: 1.0,
+            trade_start_delay: 2,
+            desired_supply_days: 30.0,
+            critical_supply_days: 15.0,
+            ai_files_moddir_only: false,
         }
     }
 }
@@ -665,6 +717,31 @@ impl Params {
         f("diplomacy", 4, &mut p.minister_value_replacing);
         f("diplomacy", 8, &mut p.puppets_of_puppets);
         f("diplomacy", 12, &mut p.factions_join_attacked);
+        for (n, v) in [
+            (1, &mut p.ai_supply_overproduce),
+            (2, &mut p.ai_supply_overproduce_war),
+            (3, &mut p.ai_supply_max_days),
+            (6, &mut p.ai_war_reinforce_manpower),
+            (7, &mut p.ai_min_manpower),
+            (8, &mut p.ai_supply_ic_share),
+            (9, &mut p.ai_strength_peace),
+            (10, &mut p.ai_strength_war),
+            (11, &mut p.ai_strength_major),
+        ] {
+            f("ai", n, v);
+        }
+        // `0x78BDE5`: ai[8] below 0 or above 1 is 1.
+        if !(0.0..=1.0).contains(&p.ai_supply_ic_share) {
+            p.ai_supply_ic_share = 1.0;
+        }
+        ftol("ai", 4, &mut p.ai_garrison_series);
+        ftol("ai", 5, &mut p.ai_serial_min_ic);
+        ftol("trade", 2, &mut p.trade_start_delay);
+        f("trade", 6, &mut p.desired_supply_days);
+        f("trade", 7, &mut p.critical_supply_days);
+        if let Some(x) = misc.get("mod", 40) {
+            p.ai_files_moddir_only = x != 0.0;
+        }
         p.max_active_teams = p.max_active_teams.min(50);
         p.min_active_teams = p.min_active_teams.min(p.max_active_teams);
         p

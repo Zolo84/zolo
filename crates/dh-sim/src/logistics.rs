@@ -35,7 +35,7 @@ impl Logistics {
 }
 
 impl World {
-    fn province_ic_size(&self, ctx: &MoveContext, p: u32) -> f32 {
+    pub(crate) fn province_ic_size(&self, ctx: &MoveContext, p: u32) -> f32 {
         self.province_ic
             .get(&p)
             .copied()
@@ -120,7 +120,7 @@ impl World {
     /// Daily supply need of a division for the load (`0x4FD380(0)` plus
     /// `0x4FD570(0)`): combat is ignored. Air and naval divisions count as
     /// at their base or in port when they stand on land.
-    fn load_need(&self, ctx: &MoveContext, unit: usize, d: &Division) -> (f32, f32) {
+    pub(crate) fn load_need(&self, ctx: &MoveContext, unit: usize, d: &Division) -> (f32, f32) {
         let p = &self.params;
         let u = &self.units[unit];
         let stats = ctx.units.division_stats(d);

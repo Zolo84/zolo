@@ -20,7 +20,9 @@
 //! the energy-to-oil conversion; puppets; spy upkeep (nothing for the AI);
 //! stockpile limits (off in the shipped game); dissent; and output lost to
 //! bombing or conquest (a province always yields its `Province.csv`
-//! amounts). The AI's sliders are simplified (see [`World::set_ai_sliders`]).
+//! amounts). The AI's daily sliders are simplified (see
+//! [`World::set_ai_sliders`]); [`crate::ai_production`] sets them as the
+//! game's economy agent does, and then [`Economy::ai_sliders`] is off.
 //!
 //! The game computes on the x87 at double precision and rounds to single
 //! precision where it stores; the code does the same (`as f32`), except
@@ -32,8 +34,8 @@ use dh_data::Difficulty;
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
-/// The share of the IC the AI puts on reinforcement at most while AI files
-/// (`ai/*.ai`, their `reinforcement`) are not read.
+/// The share of the IC the AI puts on reinforcement at most by default
+/// (the AI object's constructor; its AI file's `reinforcement`).
 pub const AI_REINFORCEMENT: f32 = 0.1;
 
 pub struct Economy {
@@ -41,9 +43,11 @@ pub struct Economy {
     /// `db/difficulty.csv`; empty means no difficulty modifier.
     pub difficulty: Difficulty,
     pub difficulty_level: usize,
-    /// The largest reinforcement share the AI gives (its AI file's
-    /// `reinforcement`).
-    pub ai_reinforcement: f32,
+    /// Whether the AI's sliders are set here every day
+    /// ([`World::set_ai_sliders`], with its AI file's `reinforcement`):
+    /// on by default; turn it off when [`crate::Deployment`] runs the AI's
+    /// economy agent, which sets them as the game does.
+    pub ai_sliders: bool,
 }
 
 impl Economy {
@@ -52,7 +56,7 @@ impl Economy {
             ctx,
             difficulty: Difficulty::default(),
             difficulty_level: dh_data::difficulty::NORMAL,
-            ai_reinforcement: AI_REINFORCEMENT,
+            ai_sliders: true,
         }
     }
 
@@ -435,9 +439,10 @@ impl System for Economy {
             world.spend_consumer_goods(&tag);
             world.run_production(&tag);
             world.production_hour(&self.ctx.units, &tag);
-            if world.rules.production {
+            if world.rules.production && self.ai_sliders {
                 let d = self.difficulty_of(world, &tag);
-                world.set_ai_sliders(&self.ctx, &tag, d.dissent, self.ai_reinforcement);
+                let cap = world.countries[&tag].ai.reinforcement;
+                world.set_ai_sliders(&self.ctx, &tag, d.dissent, cap);
             }
         }
     }

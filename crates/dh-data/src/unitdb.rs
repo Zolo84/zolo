@@ -174,12 +174,31 @@ impl DivisionStats {
     }
 }
 
+/// What `division_types.txt` says of a division type besides its file
+/// (the production AI's tables, `re/ai-production` §2.2).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DivisionType {
+    /// Its real type (`type = …`, `0xDBD162`): an index of
+    /// [`DIVISION_TYPES`], or their count for an unknown one.
+    pub real: usize,
+    /// What the AI builds when it may not build this type (`transmute`,
+    /// `0xDBD392`), lower case.
+    pub transmute: Option<String>,
+    /// Every country may build it from the start (`production = yes`).
+    pub production: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UnitDb {
     pub divisions: BTreeMap<String, DivisionClass>,
     pub brigades: BTreeMap<String, BrigadeClass>,
     /// `MinSoftnessBrigades` from `misc.txt` (0 in the shipped game).
     pub min_softness_brigades: f64,
+    /// Division types as `division_types.txt` lists them, by name.
+    pub division_types: BTreeMap<String, DivisionType>,
+    /// The division type standing for each real type (`0xDBD5C2`): the
+    /// one marked `<real type> = yes`, else the first of that real type.
+    pub representative: BTreeMap<usize, String>,
 }
 
 fn branch_of_index(index: usize) -> Branch {
@@ -228,6 +247,23 @@ impl UnitDb {
                 .iter()
                 .position(|t| *t == real)
                 .unwrap_or(DIVISION_TYPES.len());
+            let block = field.value.as_block();
+            let marked = block.and_then(|b| b.get_bool(&real)).unwrap_or(false);
+            if marked || (index < DIVISION_TYPES.len() && !db.representative.contains_key(&index)) {
+                db.representative.insert(index, name.clone());
+            }
+            db.division_types.insert(
+                name.clone(),
+                DivisionType {
+                    real: index,
+                    transmute: block
+                        .and_then(|b| b.get_str("transmute"))
+                        .map(str::to_ascii_lowercase),
+                    production: block
+                        .and_then(|b| b.get_bool("production"))
+                        .unwrap_or(false),
+                },
+            );
             let file = format!("db/units/divisions/{name}.txt");
             let Ok(root) = load_script(vfs, &file, warnings) else {
                 continue;

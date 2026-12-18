@@ -1215,6 +1215,12 @@ impl Events {
                     self.refresh(world);
                 }
             }
+            // `0x713831`: a country the AI plays reads the AI file `which`
+            // over its AI object at once (an empty name: the file the
+            // game would choose now; ai_files.rs).
+            "ai" => {
+                world.exec_ai_command(c, cmd.which.as_deref().unwrap_or(""));
+            }
             // At once (their tail is not classified, except `activate` /
             // `deactivate`, which are synchronous).
             _ => return world.apply_tech_command(c, &cmd.to_tech()),
@@ -2497,10 +2503,9 @@ mod tests {
         assert!((ger.research.modifier - 1.1).abs() < 1e-6);
         // No minister 7: the minister commands are not valid, and do not run.
         let e = sim_events(&sim);
-        assert_eq!(
-            e.stats.commands_unmodelled,
-            BTreeMap::from([("ai".to_owned(), 1)])
-        );
+        assert!(e.stats.commands_unmodelled.is_empty());
+        // `ai`: the name is taken though no such file opens.
+        assert_eq!(ger.ai_file, "x.ai");
         sim.run_days(2);
         let w = &sim.world;
         // `peace`: GER's whole side; leaving the alliance costs 100.

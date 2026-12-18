@@ -673,8 +673,9 @@ fn deactivate_targets(techs: &Techs, tech: i64) -> Vec<i64> {
 pub struct Research {
     pub techs: Arc<Techs>,
     pub teams: Arc<TechTeams>,
-    /// Each country's AI file (`technology` block); a country without one
-    /// gets [`TechAi::default`].
+    /// The `technology` block to use for a country instead of its AI
+    /// object's ([`crate::Country::ai`], which [`World::load_ai_files`]
+    /// fills).
     pub ai: BTreeMap<String, TechAi>,
     /// `db/difficulty.csv`; empty means no difficulty modifier.
     pub difficulty: Difficulty,
@@ -717,7 +718,6 @@ impl System for Research {
     }
 
     fn on_day(&mut self, world: &mut World, _rng: &mut Rng) {
-        let default_ai = TechAi::default();
         let tags: Vec<String> = world.countries.keys().cloned().collect();
         for tag in tags {
             world.cancel_excess_projects(&self.techs, &tag);
@@ -725,7 +725,8 @@ impl System for Research {
                 continue;
             }
             let human = self.humans.contains(&tag);
-            let ai = (!human && self.ai_enabled).then(|| self.ai.get(&tag).unwrap_or(&default_ai));
+            let own = world.countries[&tag].ai.technology.clone();
+            let ai = (!human && self.ai_enabled).then(|| self.ai.get(&tag).unwrap_or(&own));
             let difficulty = self.difficulty_of(world, &tag);
             world.countries.get_mut(&tag).unwrap().research.spent = 0.0;
             world.tick_research(&self.techs, &self.teams, &tag, difficulty, human, ai);

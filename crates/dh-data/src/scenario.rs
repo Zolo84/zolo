@@ -129,6 +129,10 @@ pub struct ProvinceSetup {
     /// A province's buildings may come in several blocks.
     pub naval_base: Option<f64>,
     pub air_base: Option<f64>,
+    /// Anti-aircraft and radar levels (`anti_air`, `radar_station`:
+    /// building slots 4 and 8), when the block sets them.
+    pub anti_air: Option<f64>,
+    pub radar_station: Option<f64>,
     /// `province_revoltrisk` (token 0xF5, `0x562033`): the province's
     /// nationalism (`P+0x21E`, `atof`, not clamped), when set.
     pub nationalism: Option<f64>,
@@ -154,6 +158,8 @@ impl ProvinceSetup {
             points: b.get_i64("points"),
             naval_base: b.get("naval_base").map(|_| size("naval_base")),
             air_base: b.get("air_base").map(|_| size("air_base")),
+            anti_air: b.get("anti_air").map(|_| size("anti_air")),
+            radar_station: b.get("radar_station").map(|_| size("radar_station")),
             nationalism: b.get_f64("province_revoltrisk"),
         })
     }

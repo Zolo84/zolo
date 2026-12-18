@@ -137,6 +137,25 @@ pub struct Country {
     /// commands of its technologies, by type; a type without one builds
     /// model 0.
     pub newest_models: BTreeMap<String, i64>,
+    /// Division and brigade types it may build or has been barred from
+    /// (`C+0x4AD0`, `C+0x4B5C`): `activate_unit_type` /
+    /// `deactivate_unit_type` commands, by lower-case name. A type missing
+    /// here has its `division_types.txt` default (`production = yes`; a
+    /// brigade type none).
+    pub unit_types: BTreeMap<String, bool>,
+    /// Kinds of province building it may build (`C+0xE321 + kind`, by
+    /// [`dh_data::production::BUILDINGS`] index): `allow_building`
+    /// commands.
+    pub allowed_buildings: [bool; 11],
+    /// Its AI object (`[C+0x120]`, [`crate::ai_files`]): the constructor's
+    /// values overlaid by its AI files.
+    pub ai: dh_data::AiFile,
+    /// The name of its AI file (`C+0x124`, relative to `ai/`; `""` for a
+    /// scenario's `ai = { … }` block).
+    pub ai_file: String,
+    /// What its AI economy agent keeps between runs
+    /// ([`crate::ai_production::AgentState`]).
+    pub ai_agent: crate::ai_production::AgentState,
 }
 
 impl Country {
@@ -192,6 +211,11 @@ impl Country {
             gov_type: None,
             flags: BTreeMap::new(),
             newest_models: BTreeMap::new(),
+            unit_types: BTreeMap::new(),
+            allowed_buildings: [false; 11],
+            ai: dh_data::AiFile::default(),
+            ai_file: crate::ai_files::CONSTRUCTOR_AI_FILE.to_owned(),
+            ai_agent: crate::ai_production::AgentState::default(),
         }
     }
 
@@ -266,13 +290,14 @@ pub struct World {
     /// Province buildings are not modelled otherwise.
     pub buildings_built: BTreeMap<u32, [f32; 11]>,
     /// Building levels the scenario's `province` blocks set, by building
-    /// index; only the naval and air bases are read
-    /// ([`World::building_level`]).
+    /// index: naval and air bases, anti-aircraft, radar and land and
+    /// coastal forts ([`World::building_level`]).
     pub province_buildings: BTreeMap<u32, [f32; 11]>,
     /// Countries whose production finished a series of divisions or
-    /// brigades since [`crate::Deployment`] last looked: the AI deploys
-    /// its ships, aircraft and brigades at once (`0x478A95`,
-    /// [`crate::deploy`]).
+    /// brigades since [`crate::Deployment`] last looked: the AI's economy
+    /// agent runs at once (`0x478A95` → `0x67A010`: sliders, deployment of
+    /// ships, aircraft and brigades, production planner;
+    /// [`crate::ai_production`]).
     pub deploy_requests: Vec<String>,
     /// Guarantees as `(guarantor, guaranteed)` with the day given (the
     /// guarantor's relation record about the other, `rec+0xE`): the
@@ -309,6 +334,12 @@ pub struct World {
     /// Each province's manpower (`P+0x1F2`, `Province.csv`), recorded by
     /// [`World::set_continents`]; 0 until then.
     pub province_manpower: Vec<f32>,
+    /// Every AI file the game can load ([`World::load_ai_files`]); empty
+    /// until loaded.
+    pub ai_library: std::sync::Arc<dh_data::AiLibrary>,
+    /// The scenario's end (`globaldata = { enddate = … }`, `[0xD61350]`),
+    /// which limits the AI's series; none: no limit.
+    pub end_date: Option<GameDate>,
 }
 
 /// A unit on the map and the country it belongs to.
@@ -405,6 +436,8 @@ impl World {
             control_dates: BTreeMap::new(),
             country_ids: BTreeMap::new(),
             province_manpower: Vec::new(),
+            ai_library: Default::default(),
+            end_date: None,
         }
     }
 
@@ -638,6 +671,11 @@ impl World {
                 .get_block("globaldata")
                 .and_then(|g| g.get_all("flags").filter_map(|v| v.as_block()).last()),
         );
+        world.end_date = scenario
+            .root
+            .get_block("globaldata")
+            .and_then(|g| g.get_block("enddate"))
+            .and_then(GameDate::from_block);
         world.rules = scenario.rules;
         world.weather_static = scenario.weather.is_static;
         world.weather_fronts = crate::weather::fronts_from(&scenario.weather);
@@ -654,7 +692,15 @@ impl World {
             if let Some(n) = p.nationalism {
                 world.province_risk.entry(p.id).or_default().nationalism = n as f32;
             }
-            let slots = [(7, p.naval_base), (6, p.air_base)];
+            let forts = |x: f64| (x > 0.0).then_some(x);
+            let slots = [
+                (7, p.naval_base),
+                (6, p.air_base),
+                (4, p.anti_air),
+                (8, p.radar_station),
+                (3, forts(p.land_fort)),
+                (2, forts(p.coastal_fort)),
+            ];
             for (b, level) in slots {
                 if let Some(x) = level {
                     world.province_buildings.entry(p.id).or_insert([0.0; 11])[b] = x as f32;
@@ -712,8 +758,11 @@ impl World {
     /// 0.01), `building_prod_mod` / `convoy_prod_mod` (`−= value · 0.01`,
     /// at least 0.1), `industrial_multiplier which = energy_to_oil` (set to
     /// `value`), `deactivate` / `activate` (the technology `which`
-    /// joins or leaves the deactivated list) and `new_model` (model `value`
-    /// of type `which` may be built, [`Country::newest_models`]).
+    /// joins or leaves the deactivated list), `new_model` (model `value`
+    /// of type `which` may be built, [`Country::newest_models`]),
+    /// `activate_unit_type` / `deactivate_unit_type`
+    /// ([`Country::unit_types`]) and `allow_building`
+    /// ([`Country::allowed_buildings`]).
     pub fn apply_tech_commands(&mut self, tag: &str, commands: &[Command]) {
         for command in commands {
             self.apply_tech_command(tag, command);
@@ -805,6 +854,22 @@ impl World {
             }
             // A model of type `which` may be built: the newest is the
             // highest (assumed).
+            // ACTIVATE_UNIT_TYPE / DEACTIVATE_UNIT_TYPE (`C+0x4AD0`,
+            // `C+0x4B5C`): a division or brigade type by name.
+            "activate_unit_type" | "deactivate_unit_type" if !which.trim().is_empty() => {
+                country.unit_types.insert(
+                    which.trim().to_ascii_lowercase(),
+                    command.kind == "activate_unit_type",
+                );
+            }
+            // `C+0xE321 + kind`: a kind of province building.
+            "allow_building" => {
+                let b = dh_data::production::building_index(which.trim());
+                if b == 0 {
+                    return false;
+                }
+                country.allowed_buildings[b] = true;
+            }
             "new_model" if !which.trim().is_empty() => {
                 let m = command.value.unwrap_or(0.0) as i64;
                 let e = country

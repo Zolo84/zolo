@@ -790,22 +790,34 @@ fn accepts(units: &UnitDb, d: &dh_data::Division, kind: &str) -> bool {
     })
 }
 
-/// The AI's deployment as a [`System`] (§2.5). Each day, for every
-/// country that exists and that no human plays ([`World::player`]), in tag
-/// order: ships, aircraft and brigades when its production finished a
-/// series ([`World::deploy_requests`]) and when its economy agent runs
-/// (`0x679FD0`: it first schedules its next run `rand() % 2 + 1` days
-/// later; the flag `[0x87B5F0]` it tests is always set,
-/// units-events-verify §7d); land divisions when its military agent runs
-/// (`0x691120`: then again the next day at war, else `rand() % 7 + 1` days
-/// later). Both agents first run on the first day (when the game starts
-/// them is not traced). Add it after [`crate::Economy`], so that the
-/// day's production comes first.
+/// The AI's deployment and economy agents as a [`System`] (§2.5). Each
+/// day, for every country that exists and that no human plays
+/// ([`World::player`]), in tag order: its economy agent's run
+/// (`0x67A010`, [`World::run_economy_agent`]: the IC sliders, the
+/// deployment of ships, aircraft and brigades and the production planner,
+/// [`crate::ai_production`]) when its production finished a series
+/// ([`World::deploy_requests`]) and when the agent is due (`0x679FD0`: it
+/// first schedules its next run `rand() % 2 + 1` days later); land
+/// divisions when its military agent runs (`0x691120`: then again the next
+/// day at war, else `rand() % 7 + 1` days later). Both agents first run on
+/// the first day, a day after the game made them. On 1 January the AI
+/// files with `switch = yes` are switched first
+/// ([`World::yearly_ai_switch`]). Add it after [`crate::Economy`], so that
+/// the day's production comes first; turn [`crate::Economy::ai_sliders`]
+/// off when it plans production.
 pub struct Deployment {
     pub map: DeployMap,
     /// Countries whose military a human controls (`0x6A8420`): their land
     /// routine is [`World::deploy_simple`].
     pub human_control: std::collections::BTreeSet<String>,
+    /// Whether the economy agent sets the sliders and plans production
+    /// (on by default); off, it only deploys the pool's ships, aircraft
+    /// and brigades.
+    pub planner: bool,
+    /// `db/difficulty.csv` for the consumer goods the sliders give (its
+    /// `DISSENT` row); empty means no difficulty modifier.
+    pub difficulty: dh_data::Difficulty,
+    pub difficulty_level: usize,
     /// The day (hours since the start / 24) each agent runs next.
     economy_due: BTreeMap<String, u64>,
     military_due: BTreeMap<String, u64>,
@@ -816,6 +828,9 @@ impl Deployment {
         Deployment {
             map: DeployMap::new(ctx),
             human_control: Default::default(),
+            planner: true,
+            difficulty: Default::default(),
+            difficulty_level: dh_data::difficulty::NORMAL,
             economy_due: BTreeMap::new(),
             military_due: BTreeMap::new(),
         }
@@ -828,6 +843,22 @@ impl Deployment {
             self.military_due.get(tag).copied(),
         )
     }
+
+    /// A run of the economy agent of `tag` (`0x67A010`), or only its
+    /// deployment without the planner.
+    fn economy_agent(&self, world: &mut World, tag: &str, rng: &mut Rng) {
+        if self.planner {
+            let dissent = self.difficulty.modifier(
+                "DISSENT",
+                self.difficulty_level,
+                false,
+                world.diplomacy.faction_of(tag),
+            );
+            world.run_economy_agent(&self.map, tag, rng, dissent);
+        } else {
+            world.deploy_naval_air(&self.map, tag, rng);
+        }
+    }
 }
 
 impl System for Deployment {
@@ -837,18 +868,21 @@ impl System for Deployment {
 
     fn on_day(&mut self, world: &mut World, rng: &mut Rng) {
         let today = world.hour / 24;
+        if (world.date.month, world.date.day) == (1, 1) {
+            world.yearly_ai_switch();
+        }
         let requests = std::mem::take(&mut world.deploy_requests);
         for tag in world.alive() {
             if world.player.as_deref() == Some(tag.as_str()) {
                 continue;
             }
             if requests.contains(&tag) {
-                world.deploy_naval_air(&self.map, &tag, rng);
+                self.economy_agent(world, &tag, rng);
             }
             if self.economy_due.get(&tag).is_none_or(|&d| d <= today) {
                 let d = u64::from(rng.rand15() % 2 + 1);
                 self.economy_due.insert(tag.clone(), today + d);
-                world.deploy_naval_air(&self.map, &tag, rng);
+                self.economy_agent(world, &tag, rng);
             }
             if self.military_due.get(&tag).is_none_or(|&d| d <= today) {
                 if self.human_control.contains(&tag) {

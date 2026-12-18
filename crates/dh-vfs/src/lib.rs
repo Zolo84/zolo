@@ -48,6 +48,11 @@ impl Vfs {
     fn resolve_in(&self, root: &Path, rel: &str) -> Option<PathBuf> {
         let mut path = root.to_path_buf();
         for part in split(rel) {
+            // Game and mod files name paths inside the install; never let
+            // one reach outside it.
+            if part == ".." || Path::new(part).is_absolute() || part.contains(':') {
+                return None;
+            }
             let exact = path.join(part);
             if exact.exists() {
                 path = exact;
@@ -160,6 +165,20 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn refuses_paths_outside_the_roots() {
+        let dir = std::env::temp_dir().join(format!("dh-vfs-up-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("game/db")).unwrap();
+        fs::write(dir.join("secret.txt"), b"x").unwrap();
+        fs::write(dir.join("game/db/a.txt"), b"a").unwrap();
+        let vfs = Vfs::new(dir.join("game"));
+        assert!(vfs.resolve("db/a.txt").is_some());
+        assert!(vfs.resolve("../secret.txt").is_none());
+        assert!(vfs.resolve("db\\..\\..\\secret.txt").is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
