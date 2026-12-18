@@ -166,6 +166,12 @@ pub struct FrontAi {
     /// the combat estimation, not in `ai/default.ai`.
     pub largefort: Option<f32>,
     pub smallfort: Option<f32>,
+    /// `front_leader_home` / `front_leader_overseas` (`F+0xC6` / `F+0xCA`,
+    /// tokens 0x683 / 0x684, integers): weights of choosing the theatre's
+    /// front leader at home or overseas (military-ai.md §12); written only
+    /// by two Darkest Hour Full files.
+    pub front_leader_home: Option<i32>,
+    pub front_leader_overseas: Option<i32>,
     pub panic_ratio_vs_ai: f32,
     pub panic_ratio_vs_human: f32,
     /// Odds (attack strength ÷ defence) the front AI looks for, may refuse
@@ -308,8 +314,10 @@ impl CombatWeights {
 }
 
 impl FrontAi {
-    const SCALAR_KEYS: [&'static str; 16] = [
+    const SCALAR_KEYS: [&'static str; 18] = [
         "recklessness",
+        "front_leader_home",
+        "front_leader_overseas",
         "support_defense_prop",
         "largefort",
         "smallfort",
@@ -331,6 +339,14 @@ impl FrontAi {
     pub fn apply(&mut self, block: &Block) {
         let f = Fields::read(block);
         set_i32!(self, f, "enemy_reinf_days" => enemy_reinf_days);
+        for (key, dst) in [
+            ("front_leader_home", &mut self.front_leader_home),
+            ("front_leader_overseas", &mut self.front_leader_overseas),
+        ] {
+            if let Some(x) = f.i32(key) {
+                *dst = Some(x);
+            }
+        }
         if let Some(x) = f.i32("recklessness").filter(|x| (0..=3).contains(x)) {
             self.recklessness = x;
         }
@@ -635,6 +651,7 @@ mod tests {
              reserve_prop = 0.1
              base_attack_odds = 1.3
              occupied = 0.8
+             front_leader_home = 100
              enemy_handicap = { SOV = 1.5 }
              passivity = { }",
         ));
@@ -642,6 +659,8 @@ mod tests {
         assert_eq!(f.distrib_vs_ai, Distrib::Even);
         assert_eq!(f.distrib_vs_human, Distrib::Reactive);
         assert_eq!(f.enemy_reinf_days, 6);
+        assert_eq!(f.front_leader_home, Some(100));
+        assert_eq!(f.front_leader_overseas, None);
         assert_eq!(f.reserve_prop, 0.1);
         assert_eq!(f.weights.occupied, 0.8);
         assert_eq!(f.weights.strength, 1.0, "untouched keeps its default");

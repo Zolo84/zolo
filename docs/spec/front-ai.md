@@ -67,6 +67,7 @@
 | `panic_ratio_vs_ai` / `_vs_human` | `F+0x68` / `F+0x6C` | 2.5 | |
 | `base_attack_odds`, `min_attack_odds`, `max_attack_odds` | `F+0x70`, `F+0x74`, `F+0x78` | 1.3, 1.1, 3.0 | |
 | `reinforce_odds`, `withdraw_odds` | `F+0x7C`, `F+0x80` | 1.3, 0.6 | |
+| `front_leader_home`, `front_leader_overseas` | `F+0xC6`, `F+0xCA` (ціле, `atoi`; токени 0x683/0x684) | — | ваги вибору лідера театру вдома/за морем (military-ai.md §12); пишуть лише 2 файли Darkest Hour Full |
 | `recklessness` | `F+0x84` (ціле) | 1 | **приймається лише 0…3**, інше число ігнорується (поле не змінюється) |
 | `distrib_vs_ai` / `distrib_vs_human` | `F+0x88` / `F+0x8C` | `even` | див. нижче |
 | `province_priorities` | список `F+0x94` | | |
