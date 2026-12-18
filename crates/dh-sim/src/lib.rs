@@ -21,6 +21,7 @@ pub mod events;
 pub mod leaders;
 pub mod logistics;
 pub mod march;
+pub mod military_ai;
 pub mod ministers;
 pub mod movement;
 pub mod org;
