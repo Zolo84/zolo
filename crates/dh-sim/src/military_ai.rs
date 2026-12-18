@@ -1155,9 +1155,10 @@ pub fn call_off_attack(
 
 /// §9 phase A: a division whose ORG deficit (`100 · (max − org) / max`)
 /// is worse than its stack's mean by more than 30 points is split off
-/// into a stack of its own (while the stack keeps more than one).
-pub fn split_off(org_deficit: f32, stack_mean_deficit: f64) -> bool {
-    f64::from(org_deficit) - stack_mean_deficit > 30.0
+/// into a stack of its own (while the stack keeps more than one). The
+/// division's deficit stays in x87, the stack's mean is an `f32`.
+pub fn split_off(org_deficit: f64, stack_mean_deficit: f32) -> bool {
+    org_deficit - f64::from(stack_mean_deficit) > 30.0
 }
 
 /// A stack as §9 phase B compares it.
@@ -1169,8 +1170,9 @@ pub struct MergeStack {
     pub has_hq: bool,
     /// Has a garrison division (`0x51A100 == 2`).
     pub garrison: bool,
-    /// Mean max speed, mean ORG and STR deficits (%).
-    pub speed: f32,
+    /// Mean max speed, mean ORG and STR deficits (%), as computed (x87);
+    /// [`may_merge`] rounds `s`'s deficits to `f32` as the engine stores them.
+    pub speed: f64,
     pub org_deficit: f64,
     pub str_deficit: f64,
     /// Ready: standing, not fighting, `+0x176` clear (checked for `t`).
@@ -1181,7 +1183,8 @@ pub struct MergeStack {
 
 /// §9 phase B: may `t` be merged into `s`, given the room left under the
 /// leader's limit and whether the union keeps the combined arms share
-/// (`0x68A450`, only asked when either has the bonus). The differences
+/// (`0x68A450`, only asked when either has the bonus). The caller checks
+/// that `t` is a land stack other than `s`. The differences
 /// are truncated (`__ftol`) before the compare.
 pub fn may_merge(s: &MergeStack, t: &MergeStack, room: i32, union_keeps_arms: bool) -> bool {
     let tr = |x: f64| x as i32;
@@ -1191,10 +1194,10 @@ pub fn may_merge(s: &MergeStack, t: &MergeStack, room: i32, union_keeps_arms: bo
         && !s.has_hq
         && !t.has_hq
         && s.garrison == t.garrison
-        && tr(f64::from(s.speed) - f64::from(t.speed)).abs() <= 2
+        && tr(s.speed - t.speed).abs() <= 2
         && (!(s.combined_arms || t.combined_arms) || union_keeps_arms)
-        && f64::from(tr(s.org_deficit - t.org_deficit).abs()) < 25.0
-        && f64::from(tr(s.str_deficit - t.str_deficit).abs()) < 60.0
+        && f64::from(tr(f64::from(s.org_deficit as f32) - t.org_deficit).abs()) < 25.0
+        && f64::from(tr(f64::from(s.str_deficit as f32) - t.str_deficit).abs()) < 60.0
 }
 
 /// `0x68A450`: the union of two stacks keeps the combined arms bonus — no
