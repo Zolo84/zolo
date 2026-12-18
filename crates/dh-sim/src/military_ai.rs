@@ -39,10 +39,11 @@ pub struct OddsSite {
 /// The engine keeps the products on the x87 stack and returns the quotient
 /// there, so it is computed in `f64` here.
 pub fn attack_odds(front: &FrontAi, attack: f32, defence: f32, site: &OddsSite) -> f64 {
-    if attack == 0.0 {
+    // An unordered x87 compare sets C3 as for equal: NaN counts as 0.
+    if attack == 0.0 || attack.is_nan() {
         return 0.0;
     }
-    if defence == 0.0 {
+    if defence == 0.0 || defence.is_nan() {
         return 1_000_000.0;
     }
     let w = &front.weights;
@@ -98,6 +99,11 @@ pub struct EnemyFacts {
     pub war_start: Option<GameDate>,
 }
 
+fn crate_atoi(v: &dh_text::Value) -> i32 {
+    v.as_scalar()
+        .map_or(0, |s| dh_data::events::atoi(s.as_str()) as i32)
+}
+
 /// Days between two dates on 30-day months (`0x689246`): the year, month
 /// and day differences, without the hour.
 fn days_between(then: GameDate, now: GameDate) -> i64 {
@@ -115,7 +121,7 @@ fn days_between(then: GameDate, now: GameDate) -> i64 {
 /// 3. `passivity { TAG = p }` (first entry for `T`): two rolls of
 ///    `rand() % 100`; either below `p` → yes.
 /// 4. `enemy_handicap { TAG = n }`: fewer than `n` days since the war
-///    with `T` began → yes.
+///    with `T` began → yes (every entry for `T` is tried).
 /// 5. Otherwise no.
 pub fn passive_against(
     front: &FrontAi,
@@ -138,12 +144,205 @@ pub fn passive_against(
             return true;
         }
     }
-    if let (Some(n), Some(start)) = (front.enemy_handicap.i32(&tag), enemy.war_start) {
-        if days_between(start, today) < i64::from(n) {
+    // Every entry for `T` is tried (a repeated tag: the largest counts).
+    if let Some(start) = enemy.war_start {
+        let days = days_between(start, today);
+        if front
+            .enemy_handicap
+            .all(&tag)
+            .any(|v| days < i64::from(crate_atoi(v)))
+        {
             return true;
         }
     }
     false
+}
+
+/// Misc `ai[12..15]` (`misc.txt` section `ai`; globals `0x8775E4..0x8775F0`):
+/// the offensive-supply limits of the front AI.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OffensiveSupplyMisc {
+    /// `ai[12]`: keep supplies above this × the critical level (1.0).
+    pub supplies_reserve: f32,
+    /// `ai[13]`: the same for oil (1.0).
+    pub oil_reserve: f32,
+    /// `ai[14]`: skip a stack whose ESE is above this (0.8).
+    pub max_ese: f32,
+    /// `ai[15]` × 100 (the loader scales it): skip a stack whose average
+    /// ORG or STR loss, in % of the maximum, is above this (0.2 → 20).
+    pub max_damage_percent: f32,
+}
+
+impl Default for OffensiveSupplyMisc {
+    fn default() -> Self {
+        OffensiveSupplyMisc {
+            supplies_reserve: 1.0,
+            oil_reserve: 1.0,
+            max_ese: 0.8,
+            max_damage_percent: 20.0,
+        }
+    }
+}
+
+/// The supplies and oil the front AI may spend on offensive supply
+/// (`0x689840`, before its loop), or `None` when it spends nothing.
+///
+/// Before the warm-up (`[0xDC1500]`, ai-production.md §0.2): supplies
+/// must exceed 5000 and oil 10 000, and the budget is what lies above.
+/// After it: `stock − critical · ai[12/13]` (`critical` = country
+/// `+0x3BD0`, ❓ what it is); supplies must stay above 0, a negative oil
+/// budget becomes 0.
+pub fn offensive_supply_budget(
+    supplies: f32,
+    oil: f32,
+    warmed_up: bool,
+    critical: f32,
+    misc: &OffensiveSupplyMisc,
+) -> Option<(f32, f32)> {
+    if !warmed_up {
+        if supplies <= 5000.0 || oil <= 10_000.0 {
+            return None;
+        }
+        return Some((supplies - 5000.0, oil - 10_000.0));
+    }
+    let s = f64::from(supplies) - f64::from(critical) * f64::from(misc.supplies_reserve);
+    if s <= 0.0 {
+        return None;
+    }
+    let o = f64::from(oil) - f64::from(critical) * f64::from(misc.oil_reserve);
+    Some((s as f32, if o < 0.0 { 0.0 } else { o as f32 }))
+}
+
+/// One division's part of an offensive-supply cost: its daily
+/// consumption (supplies `0x4FD570(0)`, or oil as below) and its ESE
+/// (`0x4FD120(1)`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DivisionUse {
+    pub daily: f32,
+    pub ese: f32,
+}
+
+/// `0x4A44C0` / `0x4A4540`: the cost of offensive supply for a set of
+/// divisions — `2 · days · Σ daily / ESE`, the sum kept in `f32`, `days`
+/// the misc «Days in offensive supply» (`[0xD7CE84]`, vanilla 30).
+///
+/// For supplies `daily` is `0x4FD570(0)` (logistics.md A2.2, outside
+/// combat); for oil it is `f32(STR/maxSTR · fuelconsumption · maxSTR ·
+/// 0.01)`, i.e. the division's fuel use at its current strength.
+pub fn offensive_supply_cost(divisions: &[DivisionUse], days: f32) -> f64 {
+    let mut sum = 0.0f32;
+    for d in divisions {
+        sum = (f64::from(d.daily) / f64::from(d.ese) + f64::from(sum)) as f32;
+    }
+    f64::from(days) * f64::from(sum) * 2.0
+}
+
+/// The oil `daily` of [`DivisionUse`] (`0x4A4579..0x4A459B`).
+pub fn division_oil_daily(strength: f32, max_strength: f32, fuel_consumption: f32) -> f32 {
+    let share = f64::from(strength) / f64::from(max_strength);
+    let f = f64::from(fuel_consumption) * f64::from(max_strength) * f64::from(0.01f32);
+    (share * f) as f32
+}
+
+/// One of the front's stacks as offensive-supply selection sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SupplyCandidate {
+    /// `0x523D80`: the stack is in supply.
+    pub in_supply: bool,
+    /// Its province is in the front's set `+0xC8` (❓ which provinces).
+    pub excluded: bool,
+    /// `0x4FD100`: one of its divisions already has offensive supply.
+    pub already_supplied: bool,
+    /// `0x51C2F0`.
+    pub ese: f32,
+    /// `0x525850` / `0x5258E0`: the average over its divisions of
+    /// `100 · (max − current) / max` for ORG and for STR.
+    pub org_loss_percent: f32,
+    pub str_loss_percent: f32,
+    /// [`offensive_supply_cost`] of the stack alone, supplies and oil.
+    pub supplies_cost: f64,
+    pub oil_cost: f64,
+    /// `0x51A210`: the sum of its divisions' STR.
+    pub strength: f32,
+}
+
+/// `0x689840`: the stacks of a front (in the order of its list `+0xA4`)
+/// that get offensive supply, while the budget lasts. Each must be in
+/// supply, outside the excluded set, not yet supplied, ESE ≤ `ai[14]`,
+/// ORG and STR loss ≤ `ai[15]`; then supplies cost ≤ the supplies left,
+/// oil cost ≤ the oil left and oil cost ≤ STR · `max_fuel_offensive`. A
+/// stack taken pays from both budgets; one that does not fit is skipped
+/// and the next tried.
+pub fn select_offensive_supply(
+    stacks: &[SupplyCandidate],
+    budget: (f32, f32),
+    max_fuel_offensive: f32,
+    misc: &OffensiveSupplyMisc,
+) -> Vec<usize> {
+    let (mut supplies, mut oil) = budget;
+    let mut out = Vec::new();
+    for (i, s) in stacks.iter().enumerate() {
+        if !s.in_supply || s.excluded || s.already_supplied {
+            continue;
+        }
+        if s.ese > misc.max_ese
+            || s.org_loss_percent > misc.max_damage_percent
+            || s.str_loss_percent > misc.max_damage_percent
+        {
+            continue;
+        }
+        if s.supplies_cost > f64::from(supplies) || s.oil_cost > f64::from(oil) {
+            continue;
+        }
+        let (sc, oc) = (s.supplies_cost as f32, s.oil_cost as f32);
+        if f64::from(s.strength) * f64::from(max_fuel_offensive) < f64::from(oc) {
+            continue;
+        }
+        supplies = (f64::from(supplies) - f64::from(sc)) as f32;
+        oil = (f64::from(oil) - f64::from(oc)) as f32;
+        out.push(i);
+    }
+    out
+}
+
+/// A stack chosen by [`select_offensive_supply`], as the country's own
+/// check (`0x4A45D0`) sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChosenStack {
+    /// Its divisions for the supplies and the oil cost.
+    pub supplies: Vec<DivisionUse>,
+    pub oil: Vec<DivisionUse>,
+    /// The per-stack conditions: owned by the country (or 🔎 a stack whose
+    /// military it controls), a land stack, in supply, not retreating
+    /// (`+0x17B`), no division already offensively supplied.
+    pub eligible: bool,
+}
+
+/// `0x4A45D0`: the country can pay for the whole list — its cost (the
+/// divisions of all stacks summed together) plus 100 within the stock, for
+/// supplies and for oil — and every stack is eligible. An empty list passes.
+pub fn can_supply_offensively(list: &[ChosenStack], supplies: f32, oil: f32, days: f32) -> bool {
+    if list.is_empty() {
+        return true;
+    }
+    let all = |f: fn(&ChosenStack) -> &Vec<DivisionUse>| -> Vec<DivisionUse> {
+        list.iter().flat_map(|s| f(s).iter().copied()).collect()
+    };
+    if offensive_supply_cost(&all(|s| &s.supplies), days) + 100.0 > f64::from(supplies) {
+        return false;
+    }
+    if offensive_supply_cost(&all(|s| &s.oil), days) + 100.0 > f64::from(oil) {
+        return false;
+    }
+    list.iter().all(|s| s.eligible)
+}
+
+/// The core's loop after the selection (`0x680FCC..0x681008`): drop stacks
+/// from the **front** of the list until [`can_supply_offensively`] passes.
+pub fn trim_offensive_supply(list: &mut Vec<ChosenStack>, supplies: f32, oil: f32, days: f32) {
+    while !can_supply_offensively(list, supplies, oil, days) {
+        list.remove(0);
+    }
 }
 
 #[cfg(test)]
@@ -176,6 +375,12 @@ mod tests {
         let s = site(0, Weather::Clear);
         assert_eq!(attack_odds(&f, 0.0, 0.0, &s), 0.0, "attack 0 first");
         assert_eq!(attack_odds(&f, 3.0, 0.0, &s), 1_000_000.0);
+        assert_eq!(
+            attack_odds(&f, f32::NAN, 1.0, &s),
+            0.0,
+            "x87: unordered = equal"
+        );
+        assert_eq!(attack_odds(&f, 1.0, f32::NAN, &s), 1_000_000.0);
     }
 
     #[test]
@@ -263,6 +468,16 @@ mod tests {
         assert!(passive_against(&f, "SOV", &e, true, day(7, 21), &mut rng));
         assert!(!passive_against(&f, "SOV", &e, true, day(7, 22), &mut rng));
         assert!(!passive_against(&f, "ENG", &e, true, day(7, 1), &mut rng));
+        // A tag written twice: either entry holds the front back.
+        let twice = front_with("enemy_handicap = { SOV = 5 SOV = 30 }");
+        assert!(passive_against(
+            &twice,
+            "SOV",
+            &e,
+            true,
+            day(7, 21),
+            &mut rng
+        ));
         let no_war = EnemyFacts {
             war_start: None,
             ..e
@@ -315,5 +530,114 @@ mod tests {
         assert_eq!(days_between(d(1941, 6, 22), d(1941, 7, 22)), 30);
         assert_eq!(days_between(d(1941, 12, 31), d(1942, 1, 1)), 0);
         assert_eq!(days_between(d(1939, 9, 1), d(1940, 9, 1)), 360);
+    }
+
+    #[test]
+    fn budget_before_and_after_warm_up() {
+        let m = OffensiveSupplyMisc::default();
+        assert_eq!(
+            offensive_supply_budget(5000.0, 20_000.0, false, 0.0, &m),
+            None
+        );
+        assert_eq!(
+            offensive_supply_budget(6000.0, 10_000.0, false, 0.0, &m),
+            None
+        );
+        assert_eq!(
+            offensive_supply_budget(6000.0, 12_000.0, false, 9e9, &m),
+            Some((1000.0, 2000.0)),
+            "the critical level is not used before the warm-up"
+        );
+        assert_eq!(
+            offensive_supply_budget(600.0, 50.0, true, 100.0, &m),
+            Some((500.0, 0.0)),
+            "negative oil becomes 0"
+        );
+        assert_eq!(offensive_supply_budget(100.0, 500.0, true, 100.0, &m), None);
+    }
+
+    #[test]
+    fn cost_is_twice_the_days_of_use_over_ese() {
+        let d = [
+            DivisionUse {
+                daily: 1.0,
+                ese: 0.5,
+            },
+            DivisionUse {
+                daily: 3.0,
+                ese: 1.0,
+            },
+        ];
+        // 2 · 30 · (2 + 3)
+        assert_eq!(offensive_supply_cost(&d, 30.0), 300.0);
+        assert_eq!(offensive_supply_cost(&[], 30.0), 0.0);
+        // Oil: fuel use 2.0 at 50 of 100 STR → 1.0 a day.
+        assert!((division_oil_daily(50.0, 100.0, 2.0) - 1.0).abs() < 1e-6);
+    }
+
+    fn candidate(cost: f64) -> SupplyCandidate {
+        SupplyCandidate {
+            in_supply: true,
+            excluded: false,
+            already_supplied: false,
+            ese: 0.5,
+            org_loss_percent: 0.0,
+            str_loss_percent: 0.0,
+            supplies_cost: cost,
+            oil_cost: cost,
+            strength: 100.0,
+        }
+    }
+
+    #[test]
+    fn selection_filters_and_spends_the_budget() {
+        let m = OffensiveSupplyMisc::default();
+        let mut v = vec![candidate(40.0); 8];
+        v[0].in_supply = false;
+        v[1].excluded = true;
+        v[2].already_supplied = true;
+        v[3].ese = 0.81;
+        v[4].org_loss_percent = 20.5;
+        v[5].str_loss_percent = 21.0;
+        v[6].supplies_cost = 110.0; // too dear, the next one still fits
+        assert_eq!(select_offensive_supply(&v, (100.0, 100.0), 1.0, &m), [7]);
+        // 70 fits; then 40 no longer does.
+        let (mut a, b) = (candidate(70.0), candidate(40.0));
+        a.oil_cost = 0.0;
+        assert_eq!(
+            select_offensive_supply(&[a, b], (100.0, 100.0), 1.0, &m),
+            [0]
+        );
+        // Exactly at the limits passes.
+        let mut w = candidate(50.0);
+        (w.ese, w.org_loss_percent) = (0.8, 20.0);
+        let two = select_offensive_supply(&[w.clone(), w.clone(), w], (100.0, 100.0), 1.0, &m);
+        assert_eq!(two, [0, 1], "the third finds the budget spent");
+        // max_fuel_offensive caps oil against STR.
+        let c = candidate(50.0);
+        assert!(
+            select_offensive_supply(std::slice::from_ref(&c), (100.0, 100.0), 0.49, &m).is_empty()
+        );
+        assert_eq!(select_offensive_supply(&[c], (100.0, 100.0), 0.5, &m), [0]);
+    }
+
+    #[test]
+    fn the_country_trims_from_the_front() {
+        let stack = |daily: f32, eligible| ChosenStack {
+            supplies: vec![DivisionUse { daily, ese: 1.0 }],
+            oil: vec![],
+            eligible,
+        };
+        // Costs 2·30·daily: 60, 120, 60 → 240 + 100 > 300.
+        let mut l = vec![stack(1.0, true), stack(2.0, true), stack(1.0, true)];
+        trim_offensive_supply(&mut l, 300.0, 1000.0, 30.0);
+        assert_eq!(l.len(), 2, "180 + 100 fits");
+        let mut l = vec![stack(1.0, true), stack(1.0, false), stack(1.0, true)];
+        trim_offensive_supply(&mut l, 1e6, 1e6, 30.0);
+        assert_eq!(l.len(), 1, "until the ineligible one is gone");
+        let mut l = vec![stack(10.0, true)];
+        trim_offensive_supply(&mut l, 600.0, 1e6, 30.0);
+        assert!(l.is_empty());
+        assert!(can_supply_offensively(&[], 0.0, 0.0, 30.0));
     }
 }

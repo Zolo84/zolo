@@ -45,6 +45,8 @@ impl Distrib {
 pub struct Fields {
     map: BTreeMap<String, Value>,
     order: Vec<String>,
+    /// Every field in file order, repeats included.
+    all: Vec<(String, Value)>,
 }
 
 impl Fields {
@@ -53,6 +55,7 @@ impl Fields {
         for item in &block.items {
             if let Item::Field(field) = item {
                 let key = field.key.to_ascii_lowercase();
+                f.all.push((key.clone(), field.value.clone()));
                 if let std::collections::btree_map::Entry::Vacant(e) = f.map.entry(key.clone()) {
                     f.order.push(key);
                     e.insert(field.value.clone());
@@ -64,6 +67,15 @@ impl Fields {
 
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.map.get(key)
+    }
+
+    /// Every value written for `key`, in file order (repeats included —
+    /// lists the engine walks whole, like `enemy_handicap`).
+    pub fn all<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a Value> + 'a {
+        self.all
+            .iter()
+            .filter(move |(k, _)| k == key)
+            .map(|(_, v)| v)
     }
 
     pub fn f32(&self, key: &str) -> Option<f32> {
