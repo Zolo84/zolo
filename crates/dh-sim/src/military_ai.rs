@@ -1241,6 +1241,117 @@ pub fn attack_threshold(
     thr
 }
 
+/// What [`target_score`] reads about an enemy province (§11.2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TargetWorth {
+    /// Neighbours (passable) controlled by the front's country.
+    pub own_neighbours: i32,
+    /// `P+0x19E` (🔎 victory points).
+    pub points: i32,
+    /// It is its controller's capital.
+    pub enemy_capital: bool,
+    /// Another front of ours borders it (`T+0x8C`).
+    pub another_front: bool,
+    /// `T+0x41`: an exposed enemy province in a region of more than three
+    /// borders it.
+    pub weak_neighbour: bool,
+    /// Current IC (`0x4ECE90`), oil, rare materials, metal, energy.
+    pub ic: f32,
+    pub oil: f32,
+    pub rare: f32,
+    pub metal: f32,
+    pub energy: f32,
+}
+
+/// §11.2.2: how much the front wants an enemy province — 100 per own
+/// neighbour, 15 per victory point, 100 100 for a capital, 200 000 when
+/// another front borders it, then (each step truncated) +1000 for
+/// `T+0x41`, 5·IC, 10·oil, 10·rare, 2·metal, energy. Higher goes first.
+pub fn target_score(w: &TargetWorth) -> i32 {
+    let mut score = 100 * w.own_neighbours + 15 * w.points;
+    if w.enemy_capital {
+        score += 100_100;
+    }
+    if w.another_front {
+        score += 200_000;
+    }
+    let step = |score: i32, x: f64| (x + f64::from(score)) as i32;
+    if w.weak_neighbour {
+        score = step(score, 1000.0);
+    }
+    score = step(score, f64::from(w.ic) * 5.0);
+    score = step(score, f64::from(w.oil) * 10.0);
+    score = step(score, f64::from(w.rare) * 10.0);
+    score = step(score, f64::from(w.metal) * 2.0);
+    step(score, f64::from(w.energy))
+}
+
+/// §11.3.3: how many enemy-facing divisions a source province keeps at
+/// home — half the enemy divisions next to it, at most 5 (rounded to
+/// even); three quarters, unbounded, where the threat was doubled; at
+/// least 1 if there are any. `None` when it keeps nothing back
+/// (`recklessness` 3 or an all-in attack).
+pub fn keep_at_home(
+    enemy_divisions: i32,
+    doubled_threat: bool,
+    recklessness: i32,
+    all_in: bool,
+) -> Option<i32> {
+    if recklessness == 3 || all_in {
+        return None;
+    }
+    let sum = f64::from(enemy_divisions);
+    let mut keep = if doubled_threat {
+        (sum * 0.75).round_ties_even() as i32
+    } else {
+        ((sum * 0.5).round_ties_even() as i32).min(5)
+    };
+    if keep == 0 && enemy_divisions > 0 {
+        keep = 1;
+    }
+    Some(keep)
+}
+
+/// What §11.3.3 does with the best stack `s0` of a source province.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupUse {
+    /// It attacks whole.
+    Whole,
+    /// It stays (support / garrison).
+    Stays,
+    /// Divisions are split off it into a new stack that stays home.
+    Split,
+}
+
+/// §11.3.3: whole if the province keeps `keep` divisions without it and
+/// has other stacks; stays if it has one division or the province would
+/// fall below `keep`; else split.
+pub fn group_use(
+    stack_divisions: i32,
+    province_divisions: i32,
+    province_stacks: i32,
+    keep: i32,
+) -> GroupUse {
+    if province_divisions - stack_divisions >= keep && province_stacks > 1 {
+        GroupUse::Whole
+    } else if stack_divisions <= 1 || province_divisions - 1 < keep {
+        GroupUse::Stays
+    } else {
+        GroupUse::Split
+    }
+}
+
+/// §11.4 (`0x688B30`): the least ORG share a stack needs to lead an
+/// attack — 0.66, or 0.2 when another front borders the target or it has
+/// no defence.
+pub fn attack_org_threshold(another_front: bool, undefended: bool) -> f32 {
+    if another_front || undefended {
+        0.2
+    } else {
+        0.66
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2083,5 +2194,40 @@ mod tests {
         assert_eq!(attack_threshold(&f, 0, true, false, false), 1.1);
         assert!((attack_threshold(&f, 0, false, true, false) - 0.77).abs() < 1e-6);
         assert!((attack_threshold(&f, 0, false, true, true) - 0.55).abs() < 1e-6);
+    }
+
+    #[test]
+    fn targets_groups_and_keeping_home() {
+        let w = TargetWorth {
+            own_neighbours: 2,
+            points: 3,
+            ic: 1.5,
+            oil: 0.25,
+            energy: 0.9,
+            ..TargetWorth::default()
+        };
+        // 200 + 45 → +7.5 → 252 → +2.5 → 254 → +0.9 → 254.
+        assert_eq!(target_score(&w), 254);
+        let cap = TargetWorth {
+            enemy_capital: true,
+            another_front: true,
+            weak_neighbour: true,
+            ..w
+        };
+        assert_eq!(target_score(&cap), 254 + 100_100 + 200_000 + 1000);
+        assert_eq!(keep_at_home(5, false, 1, false), Some(2), "2.5 → 2");
+        assert_eq!(keep_at_home(7, false, 1, false), Some(4), "3.5 → 4");
+        assert_eq!(keep_at_home(20, false, 1, false), Some(5));
+        assert_eq!(keep_at_home(20, true, 1, false), Some(15));
+        assert_eq!(keep_at_home(1, false, 1, false), Some(1), "0.5 → 0 → 1");
+        assert_eq!(keep_at_home(0, false, 1, false), Some(0));
+        assert_eq!(keep_at_home(9, false, 3, false), None);
+        assert_eq!(keep_at_home(9, false, 1, true), None);
+        assert_eq!(group_use(3, 8, 2, 5), GroupUse::Whole);
+        assert_eq!(group_use(3, 8, 1, 5), GroupUse::Split);
+        assert_eq!(group_use(1, 8, 1, 5), GroupUse::Stays);
+        assert_eq!(group_use(3, 5, 1, 5), GroupUse::Stays, "4 < 5");
+        assert_eq!(attack_org_threshold(false, false), 0.66);
+        assert_eq!(attack_org_threshold(true, false), 0.2);
     }
 }
