@@ -1352,6 +1352,80 @@ pub fn attack_org_threshold(another_front: bool, undefended: bool) -> f32 {
     }
 }
 
+/// §12.3.4.4: a front's weight in the pool distribution — `max_front_ratios`
+/// for its main enemy (`ratio`, the caller looks it up; a front against a
+/// human uses `max_front_ratio`), ×1.25 against a human and ×0.5 for the
+/// others when the theatre has any front against a human.
+pub fn front_weight(ratio: f32, vs_human: bool, any_human_front: bool) -> f32 {
+    if !any_human_front {
+        return ratio;
+    }
+    (f64::from(ratio) * if vs_human { 1.25 } else { 0.5 }) as f32
+}
+
+/// §12.3.4.4: the divisions a front wants — the enemy divisions it faces
+/// (`Ф+0xFC`) or its province count + 2 (phases 1–3; + 0 in phase 4),
+/// at least 1.
+pub fn front_desired(enemy_divisions: i32, provinces: i32, phase4: bool) -> f32 {
+    let extra = if phase4 { 0 } else { 2 };
+    let d = (enemy_divisions as f32).max((provinces + extra) as f32);
+    if d < 1.0 {
+        1.0
+    } else {
+        d
+    }
+}
+
+/// Phase 2: a front over `1.2 · w · lvl + 1` (by the divisions standing
+/// in it, `here`) gives a stack back to the garrison.
+pub fn front_over_strength(here: i32, desired: f32, weight: f32, level: f32) -> bool {
+    f64::from(here) / f64::from(desired) >= f64::from(weight) * f64::from(level) * 1.2 + 1.0
+}
+
+/// Phase 3: how many divisions the garrison sends to an undermanned front
+/// (`d / des < 0.95 · w · lvl`), or 0 if it is not undermanned; a result
+/// below 1 ends the whole phase. `garrison_share` is the last `gshare`.
+#[allow(clippy::too_many_arguments)]
+pub fn garrison_sends(
+    divisions: i32,
+    provinces: i32,
+    desired: f32,
+    weight: f32,
+    level: f32,
+    garrison_share: f32,
+    max_garrison_prop: f32,
+    garrison_divisions: i32,
+) -> Option<i32> {
+    let (d, des, w) = (f64::from(divisions), f64::from(desired), f64::from(weight));
+    if provinces < 1 || d / des >= w * f64::from(level) * 0.95 {
+        return None;
+    }
+    let n1 = (w * des - d) as i32;
+    let n2 = if divisions >= provinces {
+        ((f64::from(garrison_share) - f64::from(max_garrison_prop)) * f64::from(garrison_divisions))
+            as i32
+    } else {
+        (provinces - divisions).min(garrison_divisions)
+    };
+    Some(n1.min(n2))
+}
+
+/// Phase 4: the front the garrison takes a stack from when it is below
+/// `min_garrison_prop` — the largest `d / max(Ф+0xFC, n, 1)` (first on a
+/// tie), if at least 0.75. `fronts` are `(divisions, enemy divisions,
+/// provinces)`.
+pub fn front_to_strip(fronts: &[(i32, i32, i32)]) -> Option<usize> {
+    let mut best: Option<(usize, f64)> = None;
+    for (i, &(d, fc, n)) in fronts.iter().enumerate() {
+        let r = f64::from(d) / f64::from(front_desired(fc, n, true));
+        if best.is_none_or(|(_, b)| r > b) {
+            best = Some((i, r));
+        }
+    }
+    best.filter(|&(_, r)| r >= f64::from(0.75f32))
+        .map(|(i, _)| i)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2229,5 +2303,30 @@ mod tests {
         assert_eq!(group_use(3, 5, 1, 5), GroupUse::Stays, "4 < 5");
         assert_eq!(attack_org_threshold(false, false), 0.66);
         assert_eq!(attack_org_threshold(true, false), 0.2);
+    }
+
+    #[test]
+    fn king_spreads_the_pool() {
+        assert_eq!(front_weight(2.0, false, false), 2.0);
+        assert_eq!(front_weight(2.0, true, true), 2.5);
+        assert_eq!(front_weight(2.0, false, true), 1.0);
+        assert_eq!(front_desired(10, 3, false), 10.0);
+        assert_eq!(front_desired(2, 3, false), 5.0);
+        assert_eq!(front_desired(0, 0, true), 1.0);
+        // lvl 0.5, w 2: over 2.2 per wanted division.
+        assert!(front_over_strength(22, 10.0, 2.0, 0.5));
+        assert!(!front_over_strength(21, 10.0, 2.0, 0.5));
+        // d 5 of des 10 at w 2, lvl 0.5: 0.5 < 0.95 → n1 = 15, n2 = (0.6 − 0.2)·20 = 8.
+        assert_eq!(garrison_sends(5, 4, 10.0, 2.0, 0.5, 0.6, 0.2, 20), Some(8));
+        // Fewer divisions than provinces: n2 = min(4 − 2, 20).
+        assert_eq!(garrison_sends(2, 4, 10.0, 2.0, 0.5, 0.6, 0.2, 20), Some(2));
+        assert_eq!(garrison_sends(10, 4, 10.0, 2.0, 0.5, 0.6, 0.2, 20), None);
+        assert_eq!(
+            garrison_sends(5, 4, 10.0, 2.0, 0.5, 0.2, 0.2, 20),
+            Some(0),
+            "ends the phase"
+        );
+        assert_eq!(front_to_strip(&[(3, 4, 2), (8, 4, 2), (8, 2, 4)]), Some(1));
+        assert_eq!(front_to_strip(&[(2, 4, 2)]), None, "0.5 < 0.75");
     }
 }
