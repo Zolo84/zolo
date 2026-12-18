@@ -121,7 +121,9 @@ s < 100: ratio[0] (infantry) += 100 − s
 | `war`, `neutrality`, `ferocity`, `claim_acceptance` | `A+0xCC`, `A+0xDC`, `A+0xB6`, `A+0xB82` | 50, 0, no, 0 | не для виробництва |
 | `technology` | ваги `A+4..A+0x24` | 9 × 1.0 | research.md §6 |
 | `upgrade = {…}` | байти `A+0x870+t`, `A+0x7E4+b` | 1 | повідомлення 0x1B1 / 0x1B2 (§1.2) |
-| списки й решта (`front`, `garrison`, `invasion`, `trade`, `flags`, …) | | | не для виробництва |
+| `max_front_ratio`, `max_front_ratios`, `max_garrison_prop`, `min_garrison_prop`, `strat_redeploy_threshold`, `exp_force_ratio`, `exp_force_ratios`, `no_exp_forces_to` | `dh-data::front::MilitaryFront` | див. `front-ai.md` | фронт ШІ, не для виробництва |
+| `front`, `garrison` | `dh-data::front::FrontAi`, `GarrisonAi` | див. `front-ai.md` | фронт ШІ; розібрано й прочитано, використовується пізніше |
+| списки й решта (`invasion`, `trade`, `flags`, …) | | | не для виробництва |
 | `bomber` | — | | застарілий: лише запис у журнал |
 
 | `military` | поле | типово |
