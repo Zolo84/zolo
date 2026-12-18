@@ -19,10 +19,10 @@
 //! game's ([`AiLibrary`]).
 //!
 //! The keys the production planner and the research AI read are modelled
-//! field by field; the others (diplomacy, garrisons, fronts, spies…) are
-//! kept as written in [`AiFile::other`].
+//! field by field, and so are the front AI's ([`crate::front`]); the others
+//! (diplomacy, spies…) are kept as written in [`AiFile::other`].
 
-use crate::events::{atof, atoi};
+pub(crate) use crate::events::{atof, atoi};
 use crate::tech::CATEGORIES;
 use crate::{load_script, Vfs, Warning};
 use dh_text::{Block, Value};
@@ -140,7 +140,7 @@ fn reserved_index(n: &str, rsv: &str, first: usize, extra: &str) -> Option<usize
 }
 
 /// A scalar's `atof` / `atoi` (0 for a block or no number).
-fn float(v: &Value) -> f32 {
+pub(crate) fn float(v: &Value) -> f32 {
     v.as_scalar().map_or(0.0, |s| atof(s.as_str()) as f32)
 }
 
@@ -557,6 +557,15 @@ pub struct AiFile {
     pub claim_acceptance: i32,
     pub technology: TechAi,
     pub military: MilitaryAi,
+    /// The front AI's settings: top-level `max_front_ratio` and the
+    /// garrison shares, the front's `military` knobs.
+    pub front: crate::front::MilitaryFront,
+    /// The `front = { … }` block (every key it writes replaces the old
+    /// value; the lists `enemy_handicap`/`passivity` are read anew).
+    pub front_ai: crate::front::FrontAi,
+    /// The `garrison = { … }` block (likewise; the priority lists are
+    /// read anew).
+    pub garrison: crate::front::GarrisonAi,
     pub construction: ConstructionAi,
     /// The `upgrade` block (`A+0x7E0`): a byte per division type
     /// (`A+0x870`) and brigade type (`A+0x7E4`), 1 from the constructor.
@@ -582,6 +591,9 @@ impl Default for AiFile {
             claim_acceptance: 0,
             technology: TechAi::default(),
             military: MilitaryAi::default(),
+            front: crate::front::MilitaryFront::default(),
+            front_ai: crate::front::FrontAi::default(),
+            garrison: crate::front::GarrisonAi::default(),
             construction: ConstructionAi::default(),
             upgrade_divisions: [1; TYPE_SLOTS],
             upgrade_brigades: [1; TYPE_SLOTS],
@@ -599,9 +611,9 @@ impl AiFile {
     }
 
     /// Reads an AI file's root over the current values (`0x6B3890`);
-    /// returns the keys it does not know: those of the `military` and
-    /// `construction` blocks are skipped, an unknown top-level key ends the
-    /// reading there. The `flags` block (the country's local flags,
+    /// returns the keys it does not know: those of the `military`,
+    /// `construction`, `front` and `garrison` blocks are skipped, an unknown
+    /// top-level key ends the reading there. The `flags` block (the country's local flags,
     /// `A+0x4C`) is the caller's ([`Applied::flags`]).
     pub fn apply(&mut self, root: &Block) -> Applied {
         let mut out = Applied::default();
@@ -627,6 +639,17 @@ impl AiFile {
                 "military" => {
                     if let Some(b) = v.as_block() {
                         unknown.extend(self.military.apply(b));
+                        self.front.apply_military(b);
+                    }
+                }
+                "front" => {
+                    if let Some(b) = v.as_block() {
+                        self.front_ai.apply(b);
+                    }
+                }
+                "garrison" => {
+                    if let Some(b) = v.as_block() {
+                        self.garrison.apply(b);
                     }
                 }
                 "construction" => {
@@ -650,6 +673,9 @@ impl AiFile {
                 // Obsolete: only an error in the log.
                 "bomber" => {}
                 _ if OTHER_KEYS.contains(&key.as_str()) => {
+                    if crate::front::MilitaryFront::KEYS.contains(&key.as_str()) {
+                        self.front.apply(root);
+                    }
                     self.other.insert(key, v.clone());
                 }
                 // "ai-prefs : Unexpected field": the rest of the file is
@@ -1169,6 +1195,36 @@ mod tests {
         lib.insert("default.ai", "war = 1");
         assert_eq!(lib.choose("GER", 1936, Some(3)), "default.ai");
         assert!(lib.get("default.ai").is_some());
+    }
+
+    #[test]
+    fn front_and_garrison_blocks() {
+        let ai = AiFile::from_root(&parse(
+            "max_front_ratio = 1.2 max_front_ratios = { TUR = 8 }
+             front = { recklessness = 2 distrib_vs_human = reactive occupied = 0.5 }
+             garrison = { beach = 10 war_target = 50 country_priorities = { FRA = -1 } }
+             military = { evac_islands = yes max_batch_war = 200 }",
+        ));
+        assert_eq!(ai.front.max_front_ratio, Some(1.2));
+        assert_eq!(ai.front.max_front_ratios["TUR"], 8.0);
+        assert_eq!(ai.front.evacuation, Some(true));
+        assert_eq!(ai.front_ai.recklessness, 2);
+        assert_eq!(
+            ai.front_ai.distrib_vs_human,
+            crate::front::Distrib::Reactive
+        );
+        assert_eq!(ai.front_ai.weights.occupied, 0.5);
+        assert_eq!(ai.front_ai.weights.owned, 0.7);
+        assert_eq!(ai.garrison.priority("beach"), 10);
+        assert_eq!(ai.garrison.country_priorities.len(), 1);
+        assert_eq!(ai.military.max_batch_war, 200, "the planner still reads it");
+        // A front block fully known is not an unknown `military` key.
+        assert!(applied_is_clean());
+    }
+
+    fn applied_is_clean() -> bool {
+        let root = parse("front = { a_unknown = 1 }");
+        AiFile::default().apply(&root).unknown.is_empty()
     }
 
     #[test]

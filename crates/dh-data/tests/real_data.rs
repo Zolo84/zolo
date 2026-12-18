@@ -406,6 +406,39 @@ fn vanilla_ai_files() {
     assert_eq!(lib.choose("GER", 1938, Some(3)), "GER_1936.ai");
     assert_eq!(lib.choose("GER", 1940, Some(3)), "GER_1939.ai");
     let ger = AiFile::from_root(lib.get("GER_1936.ai").unwrap());
+    // The front and garrison blocks, and the top-level garrison shares.
+    // The mod's `ger_1936.ai` (Darkest Hour Full): recklessness 2, odds
+    // 1.3 / 1.1 / 3.0, reinforce 1.2, withdraw 0.6.
+    let f = &ger.front_ai;
+    assert_eq!(
+        (f.recklessness, f.enemy_reinf_days, f.reserve_prop),
+        (2, 6, 0.1)
+    );
+    assert_eq!((f.reinforce_odds, f.withdraw_odds), (1.2, 0.6));
+    assert_eq!(
+        (f.base_attack_odds, f.min_attack_odds, f.max_attack_odds),
+        (1.3, 1.1, 3.0)
+    );
+    assert_eq!(
+        (f.weights.occupied, f.weights.owned, f.weights.river),
+        (0.7, 0.7, 1.0)
+    );
+    assert_eq!(
+        (ger.front.max_front_ratio, ger.front.max_garrison_prop),
+        (Some(1.2), Some(0.3))
+    );
+    let g = &ger.garrison;
+    // `beach` is written twice (the invader-side `beach = 0.1` later): the
+    // first value is the priority the field scan reads.
+    assert_eq!(
+        (
+            g.priority("beach"),
+            g.priority("capital"),
+            g.priority("war_target")
+        ),
+        (0, 40, 50)
+    );
+    assert_eq!((g.home_multiplier, g.overseas_multiplier), (1.0, 1.0));
     let m = &ger.military;
     assert_eq!(m.divisions.iter().sum::<f32>(), 100.0);
     let d = |k: &str| m.division(division_index(k).unwrap());
