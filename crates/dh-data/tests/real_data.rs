@@ -392,6 +392,7 @@ fn vanilla_ai_files() {
     let switch = names.iter().filter(|n| n.starts_with("switch/")).count();
     assert_eq!((top, switch), (283, 261));
     let mut unknown = Vec::new();
+    let mut distribs = std::collections::BTreeSet::new();
     for n in &names {
         let mut ai = AiFile::default();
         let applied = ai.apply(lib.get(n).unwrap());
@@ -399,16 +400,34 @@ fn vanilla_ai_files() {
             unknown.push((n.to_string(), applied.unknown));
         }
         assert!(!ai.switch, "{n}");
+        // Nor unknown keys inside the front and garrison blocks.
+        let front_known = dh_data::FrontAi::known_keys();
+        let front_unknown: Vec<_> = ai.front_ai.other.unknown(&front_known).collect();
+        let garrison_unknown: Vec<_> = ai
+            .garrison
+            .other
+            .unknown(&dh_data::GarrisonAi::KEYS)
+            .collect();
+        assert!(front_unknown.is_empty(), "{n}: front {front_unknown:?}");
+        assert!(
+            garrison_unknown.is_empty(),
+            "{n}: garrison {garrison_unknown:?}"
+        );
+        distribs.insert(ai.front_ai.distrib_vs_ai as u8);
+        distribs.insert(ai.front_ai.distrib_vs_human as u8);
     }
+    // `even`, `reactive`, `defensive`, `offensive` (3: any word the front
+    // parser does not check) and `op_defensive` are all written somewhere.
+    assert_eq!(distribs.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3, 4]);
     eprintln!("AI files with unknown keys: {unknown:?}");
     assert!(unknown.is_empty(), "{unknown:?}");
     assert_eq!(lib.choose("GER", 1936, Some(3)), "GER_1936.ai");
     assert_eq!(lib.choose("GER", 1938, Some(3)), "GER_1936.ai");
     assert_eq!(lib.choose("GER", 1940, Some(3)), "GER_1939.ai");
     let ger = AiFile::from_root(lib.get("GER_1936.ai").unwrap());
-    // The front and garrison blocks, and the top-level garrison shares.
-    // The mod's `ger_1936.ai` (Darkest Hour Full): recklessness 2, odds
-    // 1.3 / 1.1 / 3.0, reinforce 1.2, withdraw 0.6.
+    // The front and garrison blocks, and the top-level garrison shares, of
+    // the vanilla `ai/ger_1936.ai`: recklessness 2, odds 1.3 / 1.1 / 3.0,
+    // reinforce 1.2, withdraw 0.6.
     let f = &ger.front_ai;
     assert_eq!(
         (f.recklessness, f.enemy_reinf_days, f.reserve_prop),
@@ -428,8 +447,8 @@ fn vanilla_ai_files() {
         (Some(1.2), Some(0.3))
     );
     let g = &ger.garrison;
-    // `beach` is written twice (the invader-side `beach = 0.1` later): the
-    // first value is the priority the field scan reads.
+    // The vanilla file (no mod selected): `beach = 0`. Its later
+    // `beach = 0.1` belongs to the `invasion` block.
     assert_eq!(
         (
             g.priority("beach"),

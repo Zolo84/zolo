@@ -10,22 +10,30 @@ use crate::ai::{atoi, float};
 use dh_text::{Block, Item, Value};
 use std::collections::BTreeMap;
 
-/// `distrib_vs_ai` / `distrib_vs_human`: how the AI spreads its troops when
-/// a front needs more than all of them (`even`, `reactive`).
+/// `distrib_vs_ai` / `distrib_vs_human`: how the AI spreads its troops
+/// over its fronts (`F+0x88` / `F+0x8C`). The discriminants are the numbers
+/// the front parser (`0x6C0340`) stores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
 pub enum Distrib {
     #[default]
-    Even,
-    Reactive,
+    Even = 0,
+    Reactive = 1,
+    Defensive = 2,
+    /// `offensive` — and any other word: the parser checks only the four
+    /// others, so everything else lands here.
+    Offensive = 3,
+    OpDefensive = 4,
 }
 
 impl Distrib {
-    /// Any other word reads as `even`.
     fn parse(s: &str) -> Self {
-        if s.eq_ignore_ascii_case("reactive") {
-            Distrib::Reactive
-        } else {
-            Distrib::Even
+        match s.to_ascii_lowercase().as_str() {
+            "even" => Distrib::Even,
+            "reactive" => Distrib::Reactive,
+            "defensive" => Distrib::Defensive,
+            "op_defensive" => Distrib::OpDefensive,
+            _ => Distrib::Offensive,
         }
     }
 }
@@ -131,7 +139,8 @@ fn int_of(v: &Value) -> i64 {
 /// The `front = { … }` block: the front AI's settings.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FrontAi {
-    /// 0–3, how far the AI pushes beyond the odds it likes.
+    /// 0–3, how far the AI pushes beyond the odds it likes; a number
+    /// outside 0–3 is ignored.
     pub recklessness: i32,
     pub distrib_vs_ai: Distrib,
     pub distrib_vs_human: Distrib,
@@ -139,6 +148,12 @@ pub struct FrontAi {
     pub enemy_reinf_days: i32,
     /// Share of the troops kept out of the fronts.
     pub reserve_prop: f32,
+    /// `support_defense_prop` (`F+0x60`): not in `ai/default.ai`.
+    pub support_defense_prop: Option<f32>,
+    /// `largefort` / `smallfort` (`F+0x38` / `F+0x3C`): fort weights of
+    /// the combat estimation, not in `ai/default.ai`.
+    pub largefort: Option<f32>,
+    pub smallfort: Option<f32>,
     pub panic_ratio_vs_ai: f32,
     pub panic_ratio_vs_human: f32,
     /// Odds (attack strength ÷ defence) the front AI looks for, may refuse
@@ -149,6 +164,8 @@ pub struct FrontAi {
     pub reinforce_odds: f32,
     pub withdraw_odds: f32,
     pub weights: CombatWeights,
+    /// `province_priorities { prov = n }` (`F+0x94`).
+    pub province_priorities: BTreeMap<String, Value>,
     /// The per-country `enemy_handicap` and `passivity` blocks.
     pub enemy_handicap: Fields,
     pub passivity: Fields,
@@ -279,8 +296,11 @@ impl CombatWeights {
 }
 
 impl FrontAi {
-    const SCALAR_KEYS: [&'static str; 13] = [
+    const SCALAR_KEYS: [&'static str; 16] = [
         "recklessness",
+        "support_defense_prop",
+        "largefort",
+        "smallfort",
         "distrib_vs_ai",
         "distrib_vs_human",
         "enemy_reinf_days",
@@ -295,14 +315,22 @@ impl FrontAi {
         "enemy_handicap",
     ];
 
-    /// Reads one `front { … }` block over the current values (`0x6B3890`).
+    /// Reads one `front { … }` block over the current values (`0x6C0340`).
     pub fn apply(&mut self, block: &Block) {
         let f = Fields::read(block);
-        set_i32!(
-            self, f,
-            "recklessness" => recklessness,
-            "enemy_reinf_days" => enemy_reinf_days,
-        );
+        set_i32!(self, f, "enemy_reinf_days" => enemy_reinf_days);
+        if let Some(x) = f.i32("recklessness").filter(|x| (0..=3).contains(x)) {
+            self.recklessness = x;
+        }
+        for (key, dst) in [
+            ("support_defense_prop", &mut self.support_defense_prop),
+            ("largefort", &mut self.largefort),
+            ("smallfort", &mut self.smallfort),
+        ] {
+            if let Some(x) = f.f32(key) {
+                *dst = Some(x);
+            }
+        }
         for (key, dst) in [
             ("distrib_vs_ai", &mut self.distrib_vs_ai),
             ("distrib_vs_human", &mut self.distrib_vs_human),
@@ -323,6 +351,9 @@ impl FrontAi {
             "withdraw_odds" => withdraw_odds,
         );
         self.weights.apply(&f);
+        if f.block("province_priorities").is_some() {
+            self.province_priorities = f.map("province_priorities");
+        }
         // A list replaces its old numbers.
         for (key, dst) in [
             ("enemy_handicap", &mut self.enemy_handicap),
@@ -339,7 +370,7 @@ impl FrontAi {
     /// the combat weights included).
     pub fn known_keys() -> Vec<&'static str> {
         let mut k = Self::SCALAR_KEYS.to_vec();
-        k.extend(["passivity"]);
+        k.extend(["passivity", "province_priorities"]);
         k.extend(CombatWeights::KEYS);
         k
     }
@@ -356,6 +387,8 @@ pub struct GarrisonAi {
     pub war_zone_odds: f32,
     pub key_point_prio_mult: f32,
     pub revolt_risk_mult: f32,
+    /// `reserves` (`G+0x0E`): not in `ai/default.ai` (others write 0–80).
+    pub reserves: Option<i32>,
     /// `beach`, `capital`, `human_border`, `war_target`,
     /// `opposing_alliance`, `claim_threat`, `unstable_border`.
     pub priorities: BTreeMap<String, i32>,
@@ -387,6 +420,7 @@ impl Default for GarrisonAi {
             war_zone_odds: 2.0,
             key_point_prio_mult: 1.0,
             revolt_risk_mult: 1.0,
+            reserves: None,
             priorities: priorities
                 .into_iter()
                 .map(|(k, v)| (k.to_owned(), v))
@@ -411,8 +445,9 @@ impl GarrisonAi {
         "unstable_border",
     ];
 
-    pub const KEYS: [&'static str; 18] = [
+    pub const KEYS: [&'static str; 19] = [
         "defend_overseas_beaches",
+        "reserves",
         "home_multiplier",
         "overseas_multiplier",
         "home_peace_cap",
@@ -448,6 +483,9 @@ impl GarrisonAi {
         if let Some(x) = f.i32("home_peace_cap") {
             self.home_peace_cap = x;
         }
+        if let Some(x) = f.i32("reserves") {
+            self.reserves = Some(x);
+        }
         for k in Self::PRIORITY_KEYS {
             if let Some(x) = f.i32(k) {
                 self.priorities.insert(k.to_owned(), x);
@@ -473,29 +511,37 @@ impl GarrisonAi {
     }
 }
 
-/// The front AI's settings from the top level of an AI file and its
-/// `military` block (`max_front_ratio`, the garrison shares, …).
+/// The front AI's settings from the top level of an AI file
+/// (`max_front_ratio`, the garrison shares, …), read by `0x6B3890`. The
+/// `military` block's parser does not know these keys: written there, they
+/// are skipped.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MilitaryFront {
-    /// `max_front_ratio` (before a `front` block; also written inside
-    /// `military` blocks by some files).
+    /// `max_front_ratio` (`A+0xE0`).
     pub max_front_ratio: Option<f32>,
     /// `max_front_ratios { TAG = n }`.
     pub max_front_ratios: BTreeMap<String, f32>,
     pub max_garrison_prop: Option<f32>,
     pub min_garrison_prop: Option<f32>,
-    pub strat_redeploy_threshold: Option<f32>,
+    /// An integer (`A+0xD0`, `atoi`).
+    pub strat_redeploy_threshold: Option<i32>,
+    pub max_redeploying: Option<f32>,
+    pub max_fuel_offensive: Option<f32>,
     pub exp_force_ratio: Option<f32>,
     pub exp_force_ratios: BTreeMap<String, f32>,
     pub no_exp_forces_to: Vec<String>,
-    pub evacuation: Option<bool>,
+    pub evac_islands: Option<bool>,
     pub use_offensive_supply: Option<bool>,
 }
 
 impl MilitaryFront {
     /// The top-level keys it reads.
-    pub const KEYS: [&'static str; 8] = [
+    pub const KEYS: [&'static str; 12] = [
         "max_front_ratio",
+        "max_redeploying",
+        "max_fuel_offensive",
+        "evac_islands",
+        "use_offensive_supply",
         "max_front_ratios",
         "max_garrison_prop",
         "min_garrison_prop",
@@ -522,14 +568,23 @@ impl MilitaryFront {
         for (key, dst) in [
             ("max_garrison_prop", &mut self.max_garrison_prop),
             ("min_garrison_prop", &mut self.min_garrison_prop),
-            (
-                "strat_redeploy_threshold",
-                &mut self.strat_redeploy_threshold,
-            ),
+            ("max_redeploying", &mut self.max_redeploying),
+            ("max_fuel_offensive", &mut self.max_fuel_offensive),
             ("exp_force_ratio", &mut self.exp_force_ratio),
         ] {
             if let Some(x) = f.f32(key) {
                 *dst = Some(x);
+            }
+        }
+        if let Some(x) = f.i32("strat_redeploy_threshold") {
+            self.strat_redeploy_threshold = Some(x);
+        }
+        for (key, dst) in [
+            ("evac_islands", &mut self.evac_islands),
+            ("use_offensive_supply", &mut self.use_offensive_supply),
+        ] {
+            if let Some(b) = f.bool(key) {
+                *dst = Some(b);
             }
         }
         if let Some(b) = f.block("no_exp_forces_to") {
@@ -539,20 +594,6 @@ impl MilitaryFront {
                 .map(|s| s.as_str().to_ascii_uppercase())
                 .collect();
         }
-    }
-
-    /// The `military` block's garrison knobs.
-    pub fn apply_military(&mut self, block: &Block) {
-        let f = Fields::read(block);
-        for (key, dst) in [
-            ("evac_islands", &mut self.evacuation),
-            ("use_offensive_supply", &mut self.use_offensive_supply),
-        ] {
-            if let Some(b) = f.bool(key) {
-                *dst = Some(b);
-            }
-        }
-        self.apply(block);
     }
 }
 
@@ -601,18 +642,33 @@ mod tests {
     }
 
     #[test]
-    fn unknown_words_read_as_even() {
+    fn distrib_words_and_recklessness_range() {
         let mut f = FrontAi {
             distrib_vs_human: Distrib::Reactive,
+            recklessness: 2,
             ..FrontAi::default()
         };
-        f.apply(&block("distrib_vs_ai = odd"));
-        assert_eq!(f.distrib_vs_ai, Distrib::Even);
+        f.apply(&block("distrib_vs_ai = odd recklessness = 4"));
+        assert_eq!(f.distrib_vs_ai, Distrib::Offensive, "an unknown word is 3");
+        assert_eq!(f.distrib_vs_ai as u8, 3);
+        f.apply(&block("distrib_vs_ai = offensive"));
+        assert_eq!(f.distrib_vs_ai as u8, 3);
         assert_eq!(f.distrib_vs_human, Distrib::Reactive, "the other stays");
+        assert_eq!(f.recklessness, 2, "outside 0-3: ignored");
+        f.apply(&block(
+            "distrib_vs_ai = OP_DEFENSIVE distrib_vs_human = defensive recklessness = 0",
+        ));
+        assert_eq!(f.distrib_vs_ai as u8, 4);
+        assert_eq!(f.distrib_vs_human as u8, 2);
+        assert_eq!(f.recklessness, 0);
+        f.apply(&block("recklessness = -1 support_defense_prop = 0.33"));
+        assert_eq!(f.recklessness, 0);
+        assert_eq!(f.support_defense_prop, Some(0.33));
     }
 
-    /// The vanilla front blocks write `max_front_ratio` twice: the first one
-    /// is read (the engine's field scans stop at the first match).
+    /// A key written twice in one block is read at its first value (the
+    /// engine's field scans stop at the first match). No shipped file
+    /// repeats a key in the top level, `front` or `garrison`.
     #[test]
     fn a_repeated_key_is_read_at_its_first_value() {
         let f = Fields::read(&block(
@@ -651,9 +707,13 @@ mod tests {
         assert_eq!(m.max_garrison_prop, Some(0.3));
         assert_eq!(m.max_front_ratios.get("TUR"), Some(&8.0));
         assert_eq!(m.no_exp_forces_to, ["SOV", "ENG"]);
-        m.apply_military(&block("evac_islands = yes max_front_ratio = 4.0"));
-        assert_eq!(m.evacuation, Some(true));
-        assert_eq!(m.max_front_ratio, Some(4.0));
-        assert_eq!(m.use_offensive_supply, None, "not in that block");
+        m.apply(&block(
+            "evac_islands = yes strat_redeploy_threshold = 25.9 max_redeploying = 0.25",
+        ));
+        assert_eq!(m.evac_islands, Some(true));
+        assert_eq!(m.strat_redeploy_threshold, Some(25), "atoi");
+        assert_eq!(m.max_redeploying, Some(0.25));
+        assert_eq!(m.max_front_ratio, Some(1.2), "not written again: kept");
+        assert_eq!(m.use_offensive_supply, None);
     }
 }

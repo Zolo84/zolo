@@ -639,7 +639,6 @@ impl AiFile {
                 "military" => {
                     if let Some(b) = v.as_block() {
                         unknown.extend(self.military.apply(b));
-                        self.front.apply_military(b);
                     }
                 }
                 "front" => {
@@ -1203,11 +1202,15 @@ mod tests {
             "max_front_ratio = 1.2 max_front_ratios = { TUR = 8 }
              front = { recklessness = 2 distrib_vs_human = reactive occupied = 0.5 }
              garrison = { beach = 10 war_target = 50 country_priorities = { FRA = -1 } }
-             military = { evac_islands = yes max_batch_war = 200 }",
+             military = { evac_islands = yes max_front_ratio = 4 max_batch_war = 200 }",
         ));
-        assert_eq!(ai.front.max_front_ratio, Some(1.2));
+        assert_eq!(
+            ai.front.max_front_ratio,
+            Some(1.2),
+            "military does not read it"
+        );
         assert_eq!(ai.front.max_front_ratios["TUR"], 8.0);
-        assert_eq!(ai.front.evacuation, Some(true));
+        assert_eq!(ai.front.evac_islands, None, "nor that");
         assert_eq!(ai.front_ai.recklessness, 2);
         assert_eq!(
             ai.front_ai.distrib_vs_human,
