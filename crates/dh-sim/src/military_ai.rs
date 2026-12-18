@@ -345,6 +345,81 @@ pub fn trim_offensive_supply(list: &mut Vec<ChosenStack>, supplies: f32, oil: f3
     }
 }
 
+/// What [`use_strategic_redeployment`] knows about a stack and its trip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RedeployTrip {
+    /// The stack's commanding country (`0x5224F0`) has byte `+0x37A3` set
+    /// (❓ what it is).
+    pub country_flag: bool,
+    /// `0x49F780(C, stack, target)`: redeployment there is possible (🔎).
+    pub possible: bool,
+    /// `0x5BC404`: the normal move's time in hours.
+    pub hours: i32,
+    /// `0x44E540(C, stack, target)` (🔎 a distance).
+    pub distance: i32,
+    /// The stack's divisions (`+0x22`).
+    pub divisions: i32,
+    /// `0x527370(C+0x4504, 0)`: the country's divisions (🔎).
+    pub country_divisions: i32,
+    /// The country's list `+0x4518` (🔎 stacks being redeployed).
+    pub redeploying: i32,
+    /// `0x5253A0(stack)`: passes the cap below anyway (❓).
+    pub over_cap_ok: bool,
+    /// The divisions' fuel use in combat or moving, `0x4FD380(1)` each.
+    pub fuel: Vec<f32>,
+    /// `stack+0x22E` `vfunc+8` (❓); without it the fuel counts a quarter.
+    pub full_fuel: bool,
+}
+
+/// `0x6AC080`: does the front AI send a stack to `target` by strategic
+/// redeployment rather than marching?
+///
+/// `force_hours` is misc `ai[25]` («Force strategic redeployment if
+/// movement time is longer then X hours», −1 → 10 000 000);
+/// `economy` is (`economy[19]`, `economy[17]`).
+pub fn use_strategic_redeployment(
+    trip: &RedeployTrip,
+    max_redeploying: f32,
+    strat_redeploy_threshold: i32,
+    force_hours: i32,
+    economy: (f32, f32),
+) -> bool {
+    if !trip.country_flag || !trip.possible {
+        return false;
+    }
+    let t = trip.hours;
+    if t >= force_hours {
+        return true;
+    }
+    // `_ftol`: truncation.
+    let cap =
+        (f64::from(max_redeploying) * f64::from(trip.country_divisions)) as i32 - trip.redeploying;
+    if t <= (trip.distance * 3 + 3) * 8 {
+        return false;
+    }
+    if trip.divisions > cap && !trip.over_cap_ok {
+        return false;
+    }
+    if t > strat_redeploy_threshold * 24 {
+        return true;
+    }
+    let mut fuel = 0.0f32;
+    for &f in &trip.fuel {
+        fuel = (f64::from(f) + f64::from(fuel)) as f32;
+    }
+    let mut f = f64::from(fuel);
+    if !trip.full_fuel {
+        f *= 0.25;
+    }
+    let (e19, e17) = economy;
+    let march = (f64::from(t) * (f * f64::from(e19))) as f32;
+    let march6 = (f64::from(march) * f64::from(1.0f32 / 6.0)) as f32;
+    let redeploy = (f64::from(trip.divisions) * f64::from(trip.distance) * f64::from(e17)
+        + f64::from(march) * f64::from(1.0f32 / 24.0))
+        * f64::from(1.1f32);
+    redeploy < f64::from(march6)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,5 +714,77 @@ mod tests {
         trim_offensive_supply(&mut l, 600.0, 1e6, 30.0);
         assert!(l.is_empty());
         assert!(can_supply_offensively(&[], 0.0, 0.0, 30.0));
+    }
+
+    fn trip() -> RedeployTrip {
+        RedeployTrip {
+            country_flag: true,
+            possible: true,
+            hours: 200,
+            distance: 3,
+            divisions: 2,
+            country_divisions: 100,
+            redeploying: 0,
+            over_cap_ok: false,
+            fuel: vec![1.0, 1.0],
+            full_fuel: true,
+        }
+    }
+
+    #[test]
+    fn strategic_redeployment_rules() {
+        let go =
+            |t: &RedeployTrip| use_strategic_redeployment(t, 0.25, 10, 10_000_000, (1.0, 10.0));
+        let t = trip();
+        // 200 h > 96 = (3·3+3)·8 and ≤ 240 (10 days); march 200·2 = 400,
+        // /6 = 66.7; redeploy (2·3·10 + 400/24)·1.1 = 84.3 → no.
+        assert!(!go(&t));
+        // Over the threshold of 10 days → yes.
+        assert!(go(&RedeployTrip {
+            hours: 241,
+            ..t.clone()
+        }));
+        assert!(!go(&RedeployTrip {
+            hours: 240,
+            ..t.clone()
+        }));
+        // Too short a trip → no, even past the threshold days.
+        assert!(!go(&RedeployTrip {
+            hours: 96,
+            ..t.clone()
+        }));
+        // More fuel makes marching dearer: 2·10 = 20/day → march 4000.
+        assert!(go(&RedeployTrip {
+            fuel: vec![10.0, 10.0],
+            ..t.clone()
+        }));
+        // ... but a quarter of it if the flag is off: 1000/6 = 166.7 vs
+        // (60 + 41.7)·1.1 = 111.8 → still yes.
+        assert!(go(&RedeployTrip {
+            fuel: vec![10.0, 10.0],
+            full_fuel: false,
+            ..t.clone()
+        }));
+        // The cap: 0.25 · 100 − 24 = 1 < 2 divisions.
+        let capped = RedeployTrip {
+            hours: 300,
+            redeploying: 24,
+            ..t.clone()
+        };
+        assert!(!go(&capped));
+        assert!(go(&RedeployTrip {
+            over_cap_ok: true,
+            ..capped
+        }));
+        // misc ai[25]: forced at or beyond it, before any other rule.
+        let short = RedeployTrip {
+            hours: 10,
+            ..t.clone()
+        };
+        assert!(use_strategic_redeployment(&short, 0.25, 5, 10, (1.0, 10.0)));
+        assert!(!go(&RedeployTrip {
+            possible: false,
+            ..t
+        }));
     }
 }
