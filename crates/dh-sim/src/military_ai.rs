@@ -4,7 +4,7 @@
 //! odds, and the check that holds a front back from an enemy.
 
 use crate::rng::Rng;
-use dh_data::front::FrontAi;
+use dh_data::front::{Distrib, FrontAi};
 use dh_data::weather::Weather;
 use dh_data::GameDate;
 
@@ -661,27 +661,164 @@ pub fn threat(enemy_strength: f32, owner_capital: bool, defensibility: f32) -> (
 
 /// `0x684CF9..0x684E86`: does the front put its offensive off (`Ф+0x11E`)?
 /// Only with more than 3 enemy provinces next to it, more free divisions
-/// than provinces + 5, more than one standing non-reserve stack, and fewer
+/// than provinces + 5, more than one **moving** non-reserve stack
+/// (`0x5160E0`: the route is not empty), and fewer
 /// than 7 postponements so far; then if the share of front provinces with
 /// no standing stack exceeds `recklessness · 0.15`.
 pub fn postpone_offensive(
     enemy_provinces: usize,
     free_divisions: i32,
     provinces: usize,
-    standing_stacks: usize,
+    moving_stacks: usize,
     postponed: i32,
     empty_provinces: usize,
     recklessness: i32,
 ) -> bool {
     if enemy_provinces <= 3
         || free_divisions <= provinces as i32 + 5
-        || standing_stacks <= 1
+        || moving_stacks <= 1
         || provinces == 0
         || postponed >= 7
     {
         return false;
     }
     empty_provinces as f64 / provinces as f64 > f64::from(recklessness) * f64::from(0.15f32)
+}
+
+/// What the panic check (§7.4) decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Panic {
+    /// Not checked this pass (too early, or never run against nobody).
+    Unchecked,
+    /// The enemy's divisions are below `panic_ratio` × ours: calm (`Ф+0xF8 := 0`).
+    Calm,
+    /// Against the AI the front waits one more pass (`Ф+0xF8 += 1`).
+    Wait,
+    /// Ask the country for this many divisions (`vfunc[0xE0]`).
+    Request(i32),
+}
+
+/// `0x6835B7..0x683913`: does the front panic? `waited` is `Ф+0xF8`;
+/// `has_target` — a front province with infrastructure exists to send the
+/// help to (the one with the largest infrastructure size gets it), and
+/// only then is `waited` reset after a request.
+#[allow(clippy::too_many_arguments)]
+pub fn panic_check(
+    front: &FrontAi,
+    passes: i32,
+    passed_before: bool,
+    vs_human: bool,
+    enemy_divisions: i32,
+    our_divisions: i32,
+    provinces: i32,
+    has_target: bool,
+    waited: &mut i32,
+) -> Panic {
+    if passes <= 10 || !(passed_before || vs_human) {
+        return Panic::Unchecked;
+    }
+    let ratio = if vs_human {
+        front.panic_ratio_vs_human
+    } else {
+        front.panic_ratio_vs_ai
+    };
+    if our_divisions != 0
+        && f64::from(enemy_divisions) / f64::from(our_divisions) < f64::from(ratio)
+    {
+        *waited = 0;
+        return Panic::Calm;
+    }
+    let quarter = (f64::from(our_divisions) * 0.25) as f32;
+    let mut req = (quarter.round_ties_even() as i32).max(2);
+    if our_divisions + req < provinces {
+        req = provinces - our_divisions;
+    }
+    if *waited < 1 && !vs_human {
+        *waited += 1;
+        return Panic::Wait;
+    }
+    if has_target {
+        *waited = 0;
+    }
+    Panic::Request(req)
+}
+
+/// A front province's numbers the distribution (§7.6) uses.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DistribEntry {
+    /// `E+0x30` (after the doubling of §7.3).
+    pub threat: f32,
+    /// `E+0x20`.
+    pub enemy_strength: f32,
+    /// `E+0x34`.
+    pub importance: f32,
+    /// `E+0x14`.
+    pub friendly_neighbours: i32,
+}
+
+/// The total the shares divide by: `reactive` Σ threat (summed in §7.2,
+/// before the §7.3 doubling), `offensive` Σ t (the capital-doubled enemy
+/// strength), `op_defensive` max(1, Σ friendly neighbours `Ф+0x100`),
+/// `even` / `defensive` Σ importance.
+pub fn distribution_total(
+    d: Distrib,
+    threat_sum: f64,
+    t_sum: f64,
+    friendly_sum: i32,
+    importance_sum: f64,
+) -> f64 {
+    match d {
+        Distrib::Reactive => threat_sum,
+        Distrib::Offensive => t_sum,
+        Distrib::OpDefensive => f64::from(friendly_sum.max(1)),
+        Distrib::Even | Distrib::Defensive => importance_sum,
+    }
+}
+
+/// The share of the free divisions a receiving front province wants:
+/// `reactive` threat / total; `offensive` 1 − `E+0x20` / total (the
+/// receiver uses `E+0x20`, the donors `E+0x30` — as the engine does);
+/// `defensive` importance / total; `op_defensive` friendly neighbours /
+/// total; `even` 1 / provinces — times every `province_priorities`
+/// multiplier for it.
+pub fn receiver_share(
+    d: Distrib,
+    e: &DistribEntry,
+    total: f64,
+    provinces: usize,
+    priorities: &[f32],
+) -> f64 {
+    let base = match d {
+        Distrib::Reactive => f64::from(e.threat) / total,
+        Distrib::Offensive => 1.0 - f64::from(e.enemy_strength) / total,
+        Distrib::Defensive => f64::from(e.importance) / total,
+        Distrib::OpDefensive => f64::from(e.friendly_neighbours) / total,
+        Distrib::Even => 1.0 / provinces as f64,
+    };
+    priorities.iter().fold(base, |x, &m| x * f64::from(m))
+}
+
+/// The divisions a receiver asks for: none if its `share` is at most what
+/// it has (`assigned / own_free`); else `trunc((share − cur) · own_free)`;
+/// a 0 becomes 1 only for an empty province under `even`; capped so the
+/// province holds at most `cap` (`combat[51] · combat[39]`, 24 in vanilla).
+pub fn reinforcement_need(share: f64, assigned: i32, own_free: i32, even: bool, cap: i32) -> i32 {
+    let cur = f64::from(assigned) / f64::from(own_free);
+    if share <= cur {
+        return 0;
+    }
+    let mut need = ((share - cur) * f64::from(own_free)) as i32;
+    if need == 0 {
+        if assigned == 0 && even {
+            need = 1;
+        } else {
+            return 0;
+        }
+    }
+    if need + assigned > cap {
+        need = cap - assigned;
+    }
+    need
 }
 
 #[cfg(test)]
@@ -1229,6 +1366,72 @@ mod tests {
         assert!(
             postpone_offensive(4, 16, 10, 2, 0, 1, 0),
             "recklessness 0: any empty"
+        );
+    }
+
+    #[test]
+    fn panic_requests_after_waiting_against_the_ai() {
+        let f = FrontAi {
+            panic_ratio_vs_ai: 2.5,
+            panic_ratio_vs_human: 1.5,
+            ..FrontAi::default()
+        };
+        let mut w = 0;
+        let check = |w: &mut i32, human, enemy, ours| {
+            panic_check(&f, 11, true, human, enemy, ours, 3, true, w)
+        };
+        assert_eq!(
+            panic_check(&f, 10, true, false, 99, 1, 3, true, &mut w),
+            Panic::Unchecked
+        );
+        assert_eq!(check(&mut w, false, 24, 10), Panic::Calm, "2.4 < 2.5");
+        assert_eq!(check(&mut w, false, 25, 10), Panic::Wait);
+        assert_eq!(w, 1);
+        // 0.25 · 10 = 2.5 → 2 (to even).
+        assert_eq!(check(&mut w, false, 25, 10), Panic::Request(2));
+        assert_eq!(w, 0);
+        // Against a human: no waiting; 14 → 3.5 → 4.
+        assert_eq!(check(&mut w, true, 21, 14), Panic::Request(4));
+        // No divisions at all: panic; at least as many as provinces.
+        let mut w = 1;
+        assert_eq!(check(&mut w, false, 0, 0), Panic::Request(3));
+    }
+
+    #[test]
+    fn distribution_shares_and_needs() {
+        let e = DistribEntry {
+            threat: 30.0,
+            enemy_strength: 20.0,
+            importance: 150.0,
+            friendly_neighbours: 2,
+        };
+        let share = |d| receiver_share(d, &e, 100.0, 4, &[]);
+        assert_eq!(share(Distrib::Reactive), 0.3);
+        assert_eq!(share(Distrib::Offensive), 0.8, "1 − E+0x20 / total");
+        assert_eq!(share(Distrib::Defensive), 1.5);
+        assert_eq!(share(Distrib::OpDefensive), 0.02);
+        assert_eq!(share(Distrib::Even), 0.25);
+        assert_eq!(receiver_share(Distrib::Even, &e, 1.0, 4, &[2.0, 1.5]), 0.75);
+        assert_eq!(
+            distribution_total(Distrib::OpDefensive, 1.0, 2.0, 0, 3.0),
+            1.0
+        );
+        assert_eq!(distribution_total(Distrib::Even, 1.0, 2.0, 5, 3.0), 3.0);
+        // 20 free, 2 here (0.1), share 0.3: (0.3 − 0.1) · 20 is 3.999… in
+        // binary, truncated to 3 (as `_ftol` does); share 0.5 → 8.
+        assert_eq!(reinforcement_need(0.3, 2, 20, false, 24), 3);
+        assert_eq!(reinforcement_need(0.5, 2, 20, false, 24), 8);
+        assert_eq!(reinforcement_need(0.1, 2, 20, false, 24), 0, "share ≤ cur");
+        assert_eq!(
+            reinforcement_need(0.04, 0, 20, true, 24),
+            1,
+            "even: empty gets 1"
+        );
+        assert_eq!(reinforcement_need(0.04, 0, 20, false, 24), 0);
+        assert_eq!(
+            reinforcement_need(0.9, 20, 100, false, 24),
+            4,
+            "capped at 24"
         );
     }
 }
