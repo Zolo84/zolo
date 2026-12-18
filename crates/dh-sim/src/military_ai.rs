@@ -1104,7 +1104,34 @@ pub fn attacker_exhausted(org_shares: &[f32]) -> bool {
     if !org_shares.is_empty() {
         q /= org_shares.len() as f64;
     }
-    q < f64::from(0.2f32)
+    // An unordered compare (NaN) sets C0 too: such a stack is stopped.
+    q < f64::from(0.2f32) || q.is_nan()
+}
+
+/// §8.2.3 (`0x685913..0x6859AA`): what a front province under attack
+/// decides — `(retreat, stop attacking)`. `od` is the enemy's odds against
+/// it, `points` `P+0x19E` (🔎 victory points), `occupied` `0x4684D0(C)`,
+/// `org` the mean raw ORG of its stacks (0 with none). The threshold is
+/// `Tv = f32(10 · occupied + 0.1 · points + 2)`; retreat at `od ≥ Tv` or
+/// ORG ≤ 5, stop at `od ≥ Tv / 2` or ORG ≤ 15 (NaN odds: decided by ORG
+/// for the retreat, always stop).
+pub fn defence_decision(od: f32, points: i32, occupied: f32, org: f32) -> (bool, bool) {
+    let tv = (f64::from(occupied) * 10.0 + f64::from(points) * f64::from(0.1f32) + 2.0) as f32;
+    let od = f64::from(od);
+    let retreat = od >= f64::from(tv) || f64::from(org) <= 5.0;
+    let stop = od >= f64::from(tv) * 0.5 || od.is_nan() || f64::from(org) <= 15.0;
+    (retreat, stop)
+}
+
+/// §8.2.4: for an exposed front province (`E+0x40`) the retreat is decided
+/// by its friendly front neighbours instead — by the **last** of them only
+/// (as the engine overwrites it): no battle there → no; else whether the
+/// odds of the attack on it exceed 1.5. No neighbours → no retreat.
+pub fn exposed_retreat(neighbour_odds: &[Option<f64>]) -> bool {
+    match neighbour_odds.last() {
+        None | Some(None) => false,
+        Some(Some(odds)) => *odds > 1.5,
+    }
 }
 
 /// §8.1 (`0x68538F..0x6853D6`): does the front call off its attack on an
@@ -1124,6 +1151,61 @@ pub fn call_off_attack(
     let odds = attack_odds(front, attack, defence, site);
     // An unordered compare (NaN) also calls it off.
     odds <= f64::from(front.withdraw_odds) || odds.is_nan()
+}
+
+/// §9 phase A: a division whose ORG deficit (`100 · (max − org) / max`)
+/// is worse than its stack's mean by more than 30 points is split off
+/// into a stack of its own (while the stack keeps more than one).
+pub fn split_off(org_deficit: f32, stack_mean_deficit: f64) -> bool {
+    f64::from(org_deficit) - stack_mean_deficit > 30.0
+}
+
+/// A stack as §9 phase B compares it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MergeStack {
+    pub divisions: i32,
+    /// `0x5224F0`: the commanding country.
+    pub commander: u16,
+    pub has_hq: bool,
+    /// Has a garrison division (`0x51A100 == 2`).
+    pub garrison: bool,
+    /// Mean max speed, mean ORG and STR deficits (%).
+    pub speed: f32,
+    pub org_deficit: f64,
+    pub str_deficit: f64,
+    /// Ready: standing, not fighting, `+0x176` clear (checked for `t`).
+    pub ready: bool,
+    /// Has the combined arms bonus (`vfunc 0x1C (0x8C, 0)`).
+    pub combined_arms: bool,
+}
+
+/// §9 phase B: may `t` be merged into `s`, given the room left under the
+/// leader's limit and whether the union keeps the combined arms share
+/// (`0x68A450`, only asked when either has the bonus). The differences
+/// are truncated (`__ftol`) before the compare.
+pub fn may_merge(s: &MergeStack, t: &MergeStack, room: i32, union_keeps_arms: bool) -> bool {
+    let tr = |x: f64| x as i32;
+    t.ready
+        && t.divisions <= room
+        && s.commander == t.commander
+        && !s.has_hq
+        && !t.has_hq
+        && s.garrison == t.garrison
+        && tr(f64::from(s.speed) - f64::from(t.speed)).abs() <= 2
+        && (!(s.combined_arms || t.combined_arms) || union_keeps_arms)
+        && f64::from(tr(s.org_deficit - t.org_deficit).abs()) < 25.0
+        && f64::from(tr(s.str_deficit - t.str_deficit).abs()) < 60.0
+}
+
+/// `0x68A450`: the union of two stacks keeps the combined arms bonus — no
+/// garrison or militia, and `0.332 < armour / divisions < 0.667` (armour
+/// = MECH + LARM + ARM).
+pub fn union_keeps_arms(armour: i32, divisions: i32, garrison_or_militia: bool) -> bool {
+    if garrison_or_militia || divisions == 0 {
+        return false;
+    }
+    let r = f64::from(armour) / f64::from(divisions);
+    r > f64::from(0.332f32) && r < f64::from(0.667f32)
 }
 
 #[cfg(test)]
@@ -1865,5 +1947,89 @@ mod tests {
         assert!(!call_off_attack(&f, 10.0, 10.0, 3, &site));
         // From nowhere (n = 0) the defence grows by 10 %.
         assert!(call_off_attack(&f, 10.5, 10.0, 0, &site));
+    }
+
+    #[test]
+    fn a_province_under_attack_retreats_or_stops() {
+        // Tv = 0 + 0.1 · 10 + 2 = 3.
+        assert_eq!(defence_decision(3.0, 10, 0.0, 50.0), (true, true));
+        assert_eq!(
+            defence_decision(1.5, 10, 0.0, 50.0),
+            (false, true),
+            "≥ Tv/2"
+        );
+        assert_eq!(defence_decision(1.0, 10, 0.0, 50.0), (false, false));
+        assert_eq!(
+            defence_decision(1.0, 10, 0.0, 15.0),
+            (false, true),
+            "ORG ≤ 15"
+        );
+        assert_eq!(defence_decision(1.0, 10, 0.0, 5.0), (true, true), "ORG ≤ 5");
+        // Half the home IC occupied: Tv = 8.
+        assert_eq!(defence_decision(7.0, 10, 0.5, 50.0), (false, true));
+        assert_eq!(defence_decision(f32::NAN, 0, 0.0, 50.0), (false, true));
+        assert!(attacker_exhausted(&[f32::NAN]));
+        assert!(exposed_retreat(&[None, Some(2.0)]));
+        assert!(!exposed_retreat(&[Some(2.0), None]), "only the last counts");
+        assert!(!exposed_retreat(&[Some(1.5)]));
+        assert!(!exposed_retreat(&[]));
+    }
+
+    #[test]
+    fn stacks_merge_when_alike() {
+        assert!(split_off(70.0, 30.0));
+        assert!(!split_off(60.0, 30.0), "strictly more than 30");
+        let s = MergeStack {
+            divisions: 3,
+            commander: 1,
+            has_hq: false,
+            garrison: false,
+            speed: 4.0,
+            org_deficit: 10.0,
+            str_deficit: 0.0,
+            ready: true,
+            combined_arms: false,
+        };
+        let t = MergeStack {
+            divisions: 2,
+            speed: 6.9,
+            org_deficit: 34.9,
+            ..s
+        };
+        assert!(may_merge(&s, &t, 2, false), "Δspeed trunc 2, ΔORG trunc 24");
+        assert!(!may_merge(&s, &t, 1, false), "no room");
+        assert!(!may_merge(&s, &MergeStack { speed: 7.0, ..t }, 2, false));
+        assert!(!may_merge(
+            &s,
+            &MergeStack {
+                org_deficit: 35.0,
+                ..t
+            },
+            2,
+            false
+        ));
+        assert!(!may_merge(&s, &MergeStack { has_hq: true, ..t }, 2, false));
+        assert!(!may_merge(
+            &s,
+            &MergeStack {
+                garrison: true,
+                ..t
+            },
+            2,
+            false
+        ));
+        assert!(!may_merge(&s, &MergeStack { commander: 2, ..t }, 2, false));
+        let arms = MergeStack {
+            combined_arms: true,
+            ..t
+        };
+        assert!(!may_merge(&s, &arms, 2, false));
+        assert!(may_merge(&s, &arms, 2, true));
+        assert!(union_keeps_arms(2, 5, false));
+        assert!(union_keeps_arms(1, 3, false), "1/3 > 0.332");
+        assert!(!union_keeps_arms(1, 4, false), "0.25");
+        assert!(union_keeps_arms(2, 3, false), "2/3 < 0.667");
+        assert!(!union_keeps_arms(7, 10, false), "0.7");
+        assert!(!union_keeps_arms(2, 5, true));
     }
 }
