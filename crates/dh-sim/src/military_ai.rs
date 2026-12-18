@@ -874,7 +874,8 @@ pub struct StrengthInput {
     pub in_stack: bool,
     pub dig_in: f32,
     pub within_command_limit: bool,
-    pub leader_skill: f32,
+    /// `0x509D60`'s result, kept in x87 there (not rounded to `f32`).
+    pub leader_skill: f64,
     pub engineer: bool,
     pub gde: f32,
     /// The province (`prov_id > 0`) and not Ocean/River terrain: the
@@ -894,14 +895,16 @@ pub struct StrengthInput {
 
 /// `0x500360` (vtable slot `+0x2C` of a land division): the front AI's
 /// estimate of a division's combat strength, attacking or defending, with
-/// or without "effective ORG" (`eff_org`), across a river or not.
+/// or without "effective ORG" (`eff_org`), across a river or not. The
+/// engine returns `M·V` in `st0`, not rounded to `f32` (the stack sum
+/// `0x51C140` adds it to an `f32` accumulator).
 pub fn division_strength(
     d: &StrengthInput,
     att: bool,
     eff_org: bool,
     river: bool,
     m: &StrengthMisc,
-) -> f32 {
+) -> f64 {
     let f = f64::from;
     let mut o = f(d.org);
     if eff_org {
@@ -952,7 +955,7 @@ pub fn division_strength(
         mm = mul(mm, f(d.dig_in) * f(m.dig_in));
     }
     if d.in_stack && d.within_command_limit {
-        mm = mul(mm, f(d.leader_skill) * f(m.leader_skill));
+        mm = mul(mm, d.leader_skill * f(m.leader_skill));
     }
     if d.on_land {
         if let Some(w) = d.weather_mod {
@@ -962,7 +965,7 @@ pub fn division_strength(
             mm = mul(mm, f(t));
         }
         if d.land_fort > 0.0 && att {
-            let t = f(d.land_fort) * f(m.fort) * (1.0 - f(d.att_fort)) * f(d.country_fort);
+            let t = f(d.country_fort) * (f(d.land_fort) * f(m.fort)) * (1.0 - f(d.att_fort));
             mm = mul(mm, t.clamp(f(-0.99f32), 0.0));
         }
     }
@@ -979,7 +982,7 @@ pub fn division_strength(
     if mm < -0.99 {
         mm = -0.99;
     }
-    mm * v
+    f(mm) * f(v)
 }
 
 #[cfg(test)]
