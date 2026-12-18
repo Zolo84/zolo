@@ -420,6 +420,172 @@ pub fn use_strategic_redeployment(
     redeploy < f64::from(march6)
 }
 
+/// The map as the front AI's reserve pass sees it (military-ai.md §6).
+/// Provinces are ids; `country` is the front's country `C`.
+pub trait FrontMap {
+    /// Regular neighbours whose connection is not impassable (type ≠ 4), in
+    /// the province's adjacency order (`P+0x298`).
+    fn neighbours(&self, p: u32) -> Vec<u32>;
+    /// Not Ocean or River terrain (8, 9).
+    fn is_land(&self, p: u32) -> bool;
+    /// Controller id, `None` for none.
+    fn controller(&self, p: u32) -> Option<u32>;
+    /// Infrastructure exactly 0 (`0x4E92B0`).
+    fn no_infrastructure(&self, p: u32) -> bool;
+    fn terrain(&self, p: u32) -> u8;
+    /// `C` is at war with `country` (`0x44B240`).
+    fn at_war(&self, country: u32) -> bool;
+    /// `country` is allied with `C` (`0x44B2C0`, alliance byte `+0x31`).
+    fn allied(&self, country: u32) -> bool;
+}
+
+/// `0x6810E0`: a front province — it has infrastructure and a land
+/// neighbour controlled by a country `C` is at war with.
+pub fn is_front_province(map: &impl FrontMap, p: u32) -> bool {
+    if map.no_infrastructure(p) {
+        return false;
+    }
+    map.neighbours(p)
+        .into_iter()
+        .any(|n| map.is_land(n) && map.controller(n).is_some_and(|k| map.at_war(k)))
+}
+
+/// `0x6819F0..0x681EB2`: the front's reserve provinces (`Ф+0x12A`) —
+/// friendly (own or allied), non-front land provinces with infrastructure
+/// next to a front province, in insertion order — cut to
+/// `max(1, ⌊front provinces / 2⌋)` in three passes (dead ends; Mountain,
+/// Jungle, Marsh; then the lowest `front neighbours − set neighbours
+/// (+5 for the capital)`). The capital survives the first two passes.
+pub fn reserve_provinces(
+    map: &impl FrontMap,
+    country: u32,
+    capital: u32,
+    front: &[u32],
+) -> Vec<u32> {
+    let mut set: Vec<u32> = Vec::new();
+    for &p in front {
+        for n in map.neighbours(p) {
+            let Some(k) = map.controller(n) else { continue };
+            if !map.is_land(n) || map.no_infrastructure(n) {
+                continue;
+            }
+            if k != country && !map.allied(k) {
+                continue;
+            }
+            if is_front_province(map, n) || set.contains(&n) {
+                continue;
+            }
+            set.push(n);
+        }
+    }
+    if set.is_empty() {
+        return set;
+    }
+    let keep = (front.len() as i32 / 2).max(1) as usize;
+    // Pass 1: dead ends (one neighbour in the set); that neighbour is
+    // spared for the rest of the pass.
+    let mut spared: Vec<u32> = Vec::new();
+    let snapshot = set.clone();
+    for p in snapshot {
+        if spared.contains(&p) || !set.contains(&p) {
+            continue;
+        }
+        let inside: Vec<u32> = map
+            .neighbours(p)
+            .into_iter()
+            .filter(|n| set.contains(n))
+            .collect();
+        if inside.len() == 1 && set.len() > keep && p != capital {
+            set.retain(|&x| x != p);
+            spared.push(inside[0]);
+        }
+    }
+    // Pass 2: hard terrain.
+    let snapshot = set.clone();
+    for p in snapshot {
+        if set.len() > keep && p != capital && matches!(map.terrain(p), 2 | 4 | 6) {
+            set.retain(|&x| x != p);
+        }
+    }
+    // Pass 3: down to `keep`.
+    while set.len() > keep {
+        let mut best = None;
+        let mut best_score = 100_000;
+        for &p in &set {
+            let ns = map.neighbours(p);
+            let front_n = ns.iter().filter(|&&n| is_front_province(map, n)).count() as i32;
+            let inside = ns.iter().filter(|n| set.contains(n)).count() as i32;
+            let score = front_n - inside + if p == capital { 5 } else { 0 };
+            if score < best_score {
+                best_score = score;
+                best = Some(p);
+            }
+        }
+        let Some(b) = best else { break };
+        set.retain(|&x| x != b);
+    }
+    set
+}
+
+/// A front stack as the reserve pass (`0x681FC0..0x682387`) sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReserveStack {
+    pub province: u32,
+    /// A battle in its province (`0x4E4490`), it is fighting (`+0x11C`),
+    /// retreating (`+0x17B`) or has a route: not taken.
+    pub busy: bool,
+    pub in_reserve: bool,
+    /// The front's other standing (no route, not retreating) stacks in
+    /// its province, itself included.
+    pub standing_here: u32,
+    /// `0x525850`: average organisation deficit, %.
+    pub org_deficit_percent: f32,
+    /// Its worst division's organisation / maximum (`0x525740`), `None`
+    /// without divisions.
+    pub worst_org_share: Option<f32>,
+    /// It has an HQ division (`0x51C9A0`).
+    pub hq: bool,
+}
+
+/// `T = round(divisions · reserve_prop)` (`fistp`, round half to even).
+pub fn reserve_target(front_divisions: i32, reserve_prop: f32) -> i32 {
+    let x = (f64::from(front_divisions) * f64::from(reserve_prop)) as f32;
+    x.round_ties_even() as i32
+}
+
+/// One step of filling the reserve (`0x681FC0..`): the next stack to rest
+/// — standing, out of battle, not yet in reserve, not the last standing
+/// stack on a front province, average organisation deficit + 1 above 20
+/// (and above −50); the worst first, the first of equals. Filling runs only
+/// while the front has more than 5 divisions and the reserve fewer than
+/// `T − 1`.
+pub fn next_reserve_stack(map: &impl FrontMap, stacks: &[ReserveStack]) -> Option<usize> {
+    let mut best = None;
+    let mut best_score = -50.0f64;
+    for (i, s) in stacks.iter().enumerate() {
+        if s.province == 0 || s.busy || s.in_reserve {
+            continue;
+        }
+        if is_front_province(map, s.province) && s.standing_here < 2 {
+            continue;
+        }
+        let score = f64::from(s.org_deficit_percent) + 1.0;
+        if score > best_score && score > 20.0 {
+            best_score = score;
+            best = Some(i);
+        }
+    }
+    best
+}
+
+/// `0x6822F2..`: a reserve stack leaves the reserve once its worst division
+/// has at least 95 % organisation; HQ stacks never leave.
+pub fn leaves_reserve(s: &ReserveStack) -> bool {
+    !s.hq
+        && s.worst_org_share
+            .is_some_and(|x| f64::from(x) >= f64::from(0.95f32))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -786,5 +952,142 @@ mod tests {
             possible: false,
             ..t
         }));
+    }
+
+    /// A strip of provinces 1..=n in a row, each next to its neighbours;
+    /// the enemy (country 9) holds `enemy`, the rest is ours (1).
+    struct Strip {
+        n: u32,
+        enemy: Vec<u32>,
+        terrain: Vec<(u32, u8)>,
+        extra: Vec<(u32, u32)>,
+    }
+
+    impl FrontMap for Strip {
+        fn neighbours(&self, p: u32) -> Vec<u32> {
+            let mut v: Vec<u32> = [p.wrapping_sub(1), p + 1]
+                .into_iter()
+                .filter(|&x| x >= 1 && x <= self.n)
+                .collect();
+            for &(a, b) in &self.extra {
+                if a == p {
+                    v.push(b);
+                } else if b == p {
+                    v.push(a);
+                }
+            }
+            v
+        }
+        fn is_land(&self, _: u32) -> bool {
+            true
+        }
+        fn controller(&self, p: u32) -> Option<u32> {
+            Some(if self.enemy.contains(&p) { 9 } else { 1 })
+        }
+        fn no_infrastructure(&self, _: u32) -> bool {
+            false
+        }
+        fn terrain(&self, p: u32) -> u8 {
+            self.terrain.iter().find(|t| t.0 == p).map_or(0, |t| t.1)
+        }
+        fn at_war(&self, c: u32) -> bool {
+            c == 9
+        }
+        fn allied(&self, _: u32) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn front_provinces_border_the_enemy() {
+        let m = Strip {
+            n: 6,
+            enemy: vec![5, 6],
+            terrain: vec![],
+            extra: vec![],
+        };
+        let f: Vec<bool> = (1..=6).map(|p| is_front_province(&m, p)).collect();
+        assert_eq!(f, [false, false, false, true, true, true]);
+    }
+
+    #[test]
+    fn reserve_provinces_are_the_friendly_rear_cut_to_half_the_front() {
+        // 1-2-3-4 | 5 6 (enemy). Front: 4. Rear next to it: 3.
+        let m = Strip {
+            n: 6,
+            enemy: vec![5, 6],
+            terrain: vec![],
+            extra: vec![],
+        };
+        assert_eq!(reserve_provinces(&m, 1, 1, &[4]), [3]);
+        // A wider front: provinces 10, 11 front, 3 and 7 behind them.
+        let m = Strip {
+            n: 12,
+            enemy: vec![12],
+            terrain: vec![],
+            extra: vec![(10, 3), (11, 7)],
+        };
+        // 11 is the only front province (next to 12); behind it 10 and 7.
+        let r = reserve_provinces(&m, 1, 1, &[11]);
+        assert_eq!(r.len(), 1, "K = max(1, 1/2)");
+    }
+
+    #[test]
+    fn hard_terrain_goes_before_the_score_pass() {
+        // Front provinces 5 and 6 (next to enemy 7, 8 via extra links);
+        // rear 2 (Mountain) and 3 next to them: K = 1.
+        let m = Strip {
+            n: 8,
+            enemy: vec![7, 8],
+            terrain: vec![(2, 2)],
+            extra: vec![(5, 2), (6, 3)],
+        };
+        let front = [5, 6];
+        assert!(is_front_province(&m, 6));
+        let r = reserve_provinces(&m, 1, 99, &front);
+        assert_eq!(r, [3], "the mountain went first");
+        // The capital is spared by the terrain pass.
+        let r = reserve_provinces(&m, 1, 2, &front);
+        assert_eq!(r.len(), 1);
+    }
+
+    fn rs(deficit: f32) -> ReserveStack {
+        ReserveStack {
+            province: 1,
+            busy: false,
+            in_reserve: false,
+            standing_here: 1,
+            org_deficit_percent: deficit,
+            worst_org_share: Some(0.5),
+            hq: false,
+        }
+    }
+
+    #[test]
+    fn the_most_tired_rest_first() {
+        let m = Strip {
+            n: 6,
+            enemy: vec![6],
+            terrain: vec![],
+            extra: vec![],
+        };
+        let mut v = vec![rs(10.0), rs(30.0), rs(50.0), rs(19.0)];
+        v[2].busy = true;
+        assert_eq!(next_reserve_stack(&m, &v), Some(1));
+        v[1].in_reserve = true;
+        assert_eq!(next_reserve_stack(&m, &v), None, "19 + 1 is not above 20");
+        // The last standing stack on a front province stays.
+        let mut w = rs(80.0);
+        w.province = 5;
+        assert_eq!(next_reserve_stack(&m, &[w.clone()]), None);
+        w.standing_here = 2;
+        assert_eq!(next_reserve_stack(&m, &[w]), Some(0));
+        assert_eq!(reserve_target(13, 0.1), 1);
+        assert_eq!(reserve_target(25, 0.1), 2, "2.5 rounds to even");
+        let mut s = rs(0.0);
+        s.worst_org_share = Some(0.95);
+        assert!(leaves_reserve(&s));
+        s.hq = true;
+        assert!(!leaves_reserve(&s));
     }
 }
