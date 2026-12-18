@@ -1218,13 +1218,12 @@ mod tests {
         assert_eq!(ai.garrison.priority("beach"), 10);
         assert_eq!(ai.garrison.country_priorities.len(), 1);
         assert_eq!(ai.military.max_batch_war, 200, "the planner still reads it");
-        // A front block fully known is not an unknown `military` key.
-        assert!(applied_is_clean());
-    }
-
-    fn applied_is_clean() -> bool {
-        let root = parse("front = { a_unknown = 1 }");
-        AiFile::default().apply(&root).unknown.is_empty()
+        // The front and garrison blocks' keys are known ones, not unknown
+        // top-level keys that end the reading.
+        let applied = AiFile::default().apply(&parse(
+            "front = { a_unknown = 1 } garrison = { b_unknown = 2 } war = 7",
+        ));
+        assert!(applied.unknown.is_empty(), "{applied:?}");
     }
 
     #[test]
