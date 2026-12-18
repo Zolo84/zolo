@@ -3,3 +3,4 @@
 /game_data/
 *.exe
 *.dll
+__pycache__/
