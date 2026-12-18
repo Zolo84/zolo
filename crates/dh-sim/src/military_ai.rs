@@ -590,6 +590,100 @@ pub fn leaves_reserve(s: &ReserveStack) -> bool {
             .is_some_and(|x| f64::from(x) >= f64::from(0.95f32))
 }
 
+/// `E+0x2C` (`0x682917..0x682979`): a front province's defensibility —
+/// `5 · land fort size` plus Forest 25, Hills 20, Marsh 40, Mountain 45,
+/// Jungle 50 (other terrain 0), stored as `f32`.
+pub fn defensibility(land_fort: f32, terrain: u8) -> f32 {
+    let base = (f64::from(land_fort) * 5.0) as f32;
+    let bonus = match terrain {
+        1 => 25.0,
+        5 => 20.0,
+        4 => 40.0,
+        2 => 45.0,
+        6 => 50.0,
+        _ => return base,
+    };
+    (f64::from(base) + bonus) as f32
+}
+
+/// What [`importance`] reads from a province.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProvinceWorth {
+    /// `P+0x19E` (🔎 victory points).
+    pub points: i32,
+    /// A national province of its controller (`0x4E8860`).
+    pub national: bool,
+    /// IC size (`P+0x1CA→+0x10`).
+    pub ic: f32,
+    /// Oil, rare materials, metal, energy (`+0x1FE`, `+0x202`, `+0x20A`,
+    /// `+0x206`).
+    pub oil: f32,
+    pub rare: f32,
+    pub metal: f32,
+    pub energy: f32,
+    /// The capital of its owner (`0x4E8840`).
+    pub owner_capital: bool,
+}
+
+/// `E+0x34` (`0x6833F1..0x683485`): how much a front province matters —
+/// `100 + 10 · points (+20 national) + IC + 0.5 oil + 0.5 rare + 0.2 metal
+/// + 0.1 energy (+50 capital)`, with the engine's `f32` stores.
+pub fn importance(w: &ProvinceWorth) -> f32 {
+    let mut a = (f64::from(w.points) * 10.0 + 100.0) as f32;
+    if w.national {
+        a = (f64::from(a) + 20.0) as f32;
+    }
+    let x = f64::from(w.ic)
+        + f64::from(a)
+        + f64::from(w.oil) * 0.5
+        + f64::from(w.rare) * 0.5
+        + f64::from(w.metal) * f64::from(0.2f32)
+        + f64::from(w.energy) * f64::from(0.1f32);
+    let mut a = x as f32;
+    if w.owner_capital {
+        a = (f64::from(a) + 50.0) as f32;
+    }
+    a
+}
+
+/// `E+0x30` (`0x68348A..0x6834B7`): the threat to a front province — the
+/// weighted enemy strength next to it (`E+0x20`), doubled at its owner's
+/// capital, over `0.01 · defensibility + 1`. Also returns the doubled
+/// strength `t` the `offensive` distribution sums (§7.6).
+pub fn threat(enemy_strength: f32, owner_capital: bool, defensibility: f32) -> (f32, f64) {
+    let mut t = f64::from(enemy_strength);
+    if owner_capital {
+        t *= 2.0;
+    }
+    let d = f64::from(defensibility) * f64::from(0.01f32) + 1.0;
+    ((t / d) as f32, t)
+}
+
+/// `0x684CF9..0x684E86`: does the front put its offensive off (`Ф+0x11E`)?
+/// Only with more than 3 enemy provinces next to it, more free divisions
+/// than provinces + 5, more than one standing non-reserve stack, and fewer
+/// than 7 postponements so far; then if the share of front provinces with
+/// no standing stack exceeds `recklessness · 0.15`.
+pub fn postpone_offensive(
+    enemy_provinces: usize,
+    free_divisions: i32,
+    provinces: usize,
+    standing_stacks: usize,
+    postponed: i32,
+    empty_provinces: usize,
+    recklessness: i32,
+) -> bool {
+    if enemy_provinces <= 3
+        || free_divisions <= provinces as i32 + 5
+        || standing_stacks <= 1
+        || provinces == 0
+        || postponed >= 7
+    {
+        return false;
+    }
+    empty_provinces as f64 / provinces as f64 > f64::from(recklessness) * f64::from(0.15f32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1093,5 +1187,48 @@ mod tests {
         assert!(leaves_reserve(&s));
         s.hq = true;
         assert!(!leaves_reserve(&s));
+    }
+
+    #[test]
+    fn province_defensibility_importance_threat() {
+        assert_eq!(defensibility(2.0, 2), 55.0, "fort 2 in mountains");
+        assert_eq!(defensibility(0.0, 0), 0.0);
+        assert_eq!(defensibility(1.0, 3), 5.0, "desert: nothing");
+        let w = ProvinceWorth {
+            points: 5,
+            national: true,
+            ic: 10.0,
+            oil: 4.0,
+            rare: 2.0,
+            metal: 10.0,
+            energy: 20.0,
+            owner_capital: true,
+        };
+        // 150 + 20 + 10 + 2 + 1 + 2 + 2 + 50
+        assert_eq!(importance(&w), 237.0);
+        let (e, t) = threat(30.0, true, 100.0);
+        assert_eq!((e, t), (30.0, 60.0), "60 / (1 + 1)");
+        assert_eq!(threat(30.0, false, 0.0).0, 30.0);
+    }
+
+    #[test]
+    fn offensive_postponed_when_too_many_provinces_are_empty() {
+        // 10 provinces, 3 empty: 0.3 > 1 · 0.15.
+        assert!(postpone_offensive(4, 16, 10, 2, 0, 3, 1));
+        assert!(!postpone_offensive(4, 16, 10, 2, 0, 3, 2), "0.3 ≤ 0.3");
+        assert!(
+            !postpone_offensive(3, 16, 10, 2, 0, 3, 1),
+            "≤ 3 enemy provinces"
+        );
+        assert!(!postpone_offensive(4, 15, 10, 2, 0, 3, 1), "15 ≤ 10 + 5");
+        assert!(!postpone_offensive(4, 16, 10, 1, 0, 3, 1));
+        assert!(
+            !postpone_offensive(4, 16, 10, 2, 7, 3, 1),
+            "postponed 7 times"
+        );
+        assert!(
+            postpone_offensive(4, 16, 10, 2, 0, 1, 0),
+            "recklessness 0: any empty"
+        );
     }
 }
