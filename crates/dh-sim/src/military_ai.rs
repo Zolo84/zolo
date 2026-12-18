@@ -985,6 +985,116 @@ pub fn division_strength(
     f(mm) * f(v)
 }
 
+/// The terrain bonus §7.6 gives a division class in a province: Hills and
+/// mountain troops (class 8) +30, else Mountain and class 8 +50, else
+/// Mountain/Jungle/Marsh and motorised/armour (classes 3, 4, 5) −60, else
+/// Plains and classes 3/4/5 +50.
+fn transfer_terrain_bonus(terrain: u8, class: u8) -> f64 {
+    let armour = matches!(class, 3..=5);
+    match terrain {
+        5 if class == 8 => 30.0,
+        2 if class == 8 => 50.0,
+        2 | 6 | 4 if armour => -60.0,
+        0 if armour => 50.0,
+        _ => 0.0,
+    }
+}
+
+/// `0x684xxx` (§7.6): how good a donor's division is to send to a
+/// receiver — `100 · ORG / max ORG`, plus the bonus of the receiver's
+/// terrain for its class (`div+0x134`), minus the donor's. The best one
+/// (strictly greater, starting from −1) goes first.
+pub fn transfer_score(org: f32, max_org: f32, class: u8, to: u8, from: u8) -> f64 {
+    100.0 * f64::from(org) / f64::from(max_org) + transfer_terrain_bonus(to, class)
+        - transfer_terrain_bonus(from, class)
+}
+
+/// What a donor front province gives (§7.6, `0x684ED0` and the main
+/// loop): its standing divisions over what its own share wants,
+/// truncated; at least enough to bring it down to the cap `cap`;
+/// cut to 80 % when the front has plenty (`1.4 · provinces + 5 < own_free`).
+/// `in_main_loop` drops the "surplus > 0" gate the donor search applies.
+#[allow(clippy::too_many_arguments)]
+pub fn donor_gives(
+    present: i32,
+    standing: i32,
+    assigned: i32,
+    share: f64,
+    own_free: i32,
+    provinces: usize,
+    cap: i32,
+    in_main_loop: bool,
+) -> i32 {
+    let avail = present.min(standing);
+    let surplus = f64::from(avail) / f64::from(own_free) - share;
+    if !in_main_loop && (surplus <= 0.0 || assigned <= 0) {
+        return 0;
+    }
+    let mut give = (surplus * f64::from(own_free)) as i32;
+    if in_main_loop && 1.4 * provinces as f64 + 5.0 < f64::from(own_free) {
+        give = (f64::from(give) * f64::from(0.8f32)) as i32;
+    }
+    if assigned > cap && give < assigned - cap {
+        give = assigned - cap;
+    }
+    give
+}
+
+/// A front province as the placement of a free stack (§7.5) sees it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlaceEntry {
+    /// Infrastructure (`0x4E92B0`) is not zero.
+    pub passable: bool,
+    /// `E+0x20` and `E+0x18`.
+    pub enemy_strength: f32,
+    pub own_strength: f32,
+    /// Divisions already assigned (`E+0xC`).
+    pub assigned: i32,
+    /// `max(leader limit of the stack, 0x6AFBC0(E))`.
+    pub cap: i32,
+}
+
+/// `0x68391D..0x683F07`: where a free stack of `divisions` goes. The
+/// candidates are the front provinces next to it (`neighbours`, indices
+/// into `entries`) that are passable and would not overflow (`≤ cap + 1`),
+/// plus its own province if it is on the front (`here`, no cap check) —
+/// or every front province if there are none. Among them, passable and
+/// not overflowing, the largest `enemy − own` (strictly, from −100000);
+/// failing that the first front province if passable.
+pub fn place_free_stack(
+    entries: &[PlaceEntry],
+    neighbours: &[usize],
+    here: Option<usize>,
+    divisions: i32,
+) -> Option<usize> {
+    let fits = |e: &PlaceEntry| e.passable && divisions + e.assigned <= e.cap + 1;
+    let mut y: Vec<usize> = neighbours
+        .iter()
+        .copied()
+        .filter(|&i| fits(&entries[i]))
+        .collect();
+    y.extend(here);
+    let candidates: Vec<usize> = if y.is_empty() {
+        (0..entries.len()).collect()
+    } else {
+        y
+    };
+    let mut best = None;
+    let mut best_score = -100000.0f64;
+    for i in candidates {
+        let e = &entries[i];
+        if !fits(e) {
+            continue;
+        }
+        let score = f64::from(e.enemy_strength) - f64::from(e.own_strength);
+        if score > best_score {
+            best_score = score;
+            best = Some(i);
+        }
+    }
+    best.or_else(|| entries.first().filter(|e| e.passable).map(|_| 0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1652,5 +1762,59 @@ mod tests {
             division_strength(&d, false, true, false, &m),
             "the fort does not help the defender here"
         );
+    }
+
+    #[test]
+    fn transfers_prefer_rested_troops_for_their_terrain() {
+        // A fresh armoured division from mountains to plains: 100 + 50 + 60.
+        assert_eq!(transfer_score(30.0, 30.0, 4, 0, 2), 210.0);
+        // Mountain troops into mountains, from hills: 50 + 50 − 30.
+        assert_eq!(transfer_score(15.0, 30.0, 8, 2, 5), 70.0);
+        assert_eq!(
+            transfer_score(15.0, 30.0, 0, 2, 0),
+            50.0,
+            "infantry: no bonus"
+        );
+        // A donor with 6 standing of 20 free, share 0.1: (0.3 − 0.1)·20 → 3.
+        assert_eq!(donor_gives(6, 6, 6, 0.1, 20, 4, 24, false), 3);
+        assert_eq!(donor_gives(2, 6, 6, 0.1, 20, 4, 24, false), 0, "no surplus");
+        assert_eq!(
+            donor_gives(6, 6, 0, 0.1, 20, 4, 24, false),
+            0,
+            "nothing assigned"
+        );
+        // Plenty of troops (1.4·4 + 5 < 20): 80 %; over the cap: at least down to it.
+        assert_eq!(donor_gives(10, 10, 10, 0.1, 20, 4, 24, true), 6);
+        assert_eq!(donor_gives(10, 10, 30, 0.1, 20, 4, 24, true), 6);
+        assert_eq!(donor_gives(2, 2, 30, 0.5, 20, 4, 24, true), 6, "30 − 24");
+    }
+
+    #[test]
+    fn free_stacks_go_where_the_enemy_outweighs_us() {
+        let e = |enemy, own, assigned| PlaceEntry {
+            passable: true,
+            enemy_strength: enemy,
+            own_strength: own,
+            assigned,
+            cap: 12,
+        };
+        let entries = [
+            e(10.0, 0.0, 0),
+            e(30.0, 5.0, 0),
+            e(50.0, 0.0, 12),
+            e(40.0, 0.0, 0),
+        ];
+        // Neighbours 1 and 2: 2 would overflow, so 1.
+        assert_eq!(place_free_stack(&entries, &[1, 2], None, 3), Some(1));
+        // With its own province 3 on the front: 40 > 25.
+        assert_eq!(place_free_stack(&entries, &[1, 2], Some(3), 3), Some(3));
+        // No neighbour fits: every province — 3 (40) beats 2 (overflowing).
+        assert_eq!(place_free_stack(&entries, &[2], None, 3), Some(3));
+        // Nothing fits at all: the first province.
+        let full = [e(1.0, 0.0, 12), e(2.0, 0.0, 12)];
+        assert_eq!(place_free_stack(&full, &[], None, 3), Some(0));
+        let mut blocked = full;
+        blocked[0].passable = false;
+        assert_eq!(place_free_stack(&blocked, &[], None, 3), None);
     }
 }
