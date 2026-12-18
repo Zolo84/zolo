@@ -1211,6 +1211,36 @@ pub fn union_keeps_arms(armour: i32, divisions: i32, garrison_or_militia: bool) 
     r > f64::from(0.332f32) && r < f64::from(0.667f32)
 }
 
+/// §11.3 (`0x686807..0x686861`): the odds a target needs before the front
+/// attacks it — `base_attack_odds − 0.15 · postponed` (`Ф+0xF4`), or
+/// `min_attack_odds` when one target was asked for (`target_given`), and
+/// never below `min_attack_odds`; then **replaced** by `0.7 · min` when
+/// another front of ours also borders it (`T+0x8C`) and by `0.5 · min`
+/// when the front's first province is out of supply.
+pub fn attack_threshold(
+    front: &FrontAi,
+    postponed: i32,
+    target_given: bool,
+    another_front: bool,
+    no_supply: bool,
+) -> f32 {
+    let min = front.min_attack_odds;
+    let mut thr = (f64::from(front.base_attack_odds) - f64::from(postponed) * 0.15) as f32;
+    if target_given {
+        thr = min;
+    }
+    if thr < min {
+        thr = min;
+    }
+    if another_front {
+        thr = (f64::from(min) * f64::from(0.7f32)) as f32;
+    }
+    if no_supply {
+        thr = (f64::from(min) * 0.5) as f32;
+    }
+    thr
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2034,5 +2064,24 @@ mod tests {
         assert!(union_keeps_arms(2, 3, false), "2/3 < 0.667");
         assert!(!union_keeps_arms(7, 10, false), "0.7");
         assert!(!union_keeps_arms(2, 5, true));
+    }
+
+    #[test]
+    fn the_attack_threshold_falls_as_the_front_waits() {
+        let f = FrontAi {
+            base_attack_odds: 1.3,
+            min_attack_odds: 1.1,
+            ..FrontAi::default()
+        };
+        assert_eq!(attack_threshold(&f, 0, false, false, false), 1.3);
+        assert!((attack_threshold(&f, 1, false, false, false) - 1.15).abs() < 1e-6);
+        assert_eq!(
+            attack_threshold(&f, 5, false, false, false),
+            1.1,
+            "floored at min"
+        );
+        assert_eq!(attack_threshold(&f, 0, true, false, false), 1.1);
+        assert!((attack_threshold(&f, 0, false, true, false) - 0.77).abs() < 1e-6);
+        assert!((attack_threshold(&f, 0, false, true, true) - 0.55).abs() < 1e-6);
     }
 }
