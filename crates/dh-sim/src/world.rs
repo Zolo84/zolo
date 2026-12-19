@@ -48,6 +48,14 @@ pub struct Country {
     /// Chance of surprise in land battles (§3.7): `country[32]` (1.0),
     /// raised by `surprise` commands with `which = land`.
     pub land_surprise: f32,
+    /// Chance of surprise in naval battles (`+0x37D2`, re/naval §2.3):
+    /// `country[33]` (1.0), raised by `surprise` commands with `which =
+    /// naval`.
+    pub naval_surprise: f32,
+    /// What `min_positioning` / `max_positioning` commands added to the
+    /// starting `country[38]` / `country[39]`, by division type
+    /// (`C+0xE618` / `C+0xE3E8`, re/naval §2.4): `[min, max]`.
+    pub positioning: BTreeMap<String, [f32; 2]>,
     /// National stockpiles (supplies, oil, manpower…).
     pub stock: Stockpiles,
     /// What the scenario's `free = { … }` adds every day (supplies, oil,
@@ -172,6 +180,8 @@ impl Country {
             research: crate::research::ResearchState::new(p.research_modifier),
             allow_dig_in: false,
             land_surprise: p.land_surprise,
+            naval_surprise: p.naval_surprise,
+            positioning: BTreeMap::new(),
             stock: Stockpiles::default(),
             free: Stockpiles::default(),
             oil_modifier: p.oil_modifier,
@@ -340,6 +350,11 @@ pub struct World {
     /// The scenario's end (`globaldata = { enddate = … }`, `[0xD61350]`),
     /// which limits the AI's series; none: no limit.
     pub end_date: Option<GameDate>,
+    /// Naval battles in progress ([`crate::naval`]).
+    pub naval_battles: Vec<crate::naval::NavalBattle>,
+    /// The global list of sunk ships (`0xD77B36`, units-events.md §7):
+    /// a sunk ship keeps its record without an owner.
+    pub sunk_ships: Vec<crate::naval::SunkShip>,
 }
 
 /// A unit on the map and the country it belongs to.
@@ -358,6 +373,9 @@ pub struct UnitState {
     /// The last friendly province the stack stood in (`+0x142`), from which
     /// ORG regain measures the supply distance (organisation.md §2).
     pub last_friendly: Option<u32>,
+    /// Withdrawing from a battle (`+0x17B`): the stack neither starts nor
+    /// joins battles and cannot be attacked until its route ends.
+    pub retreating: bool,
 }
 
 impl UnitState {
@@ -372,6 +390,7 @@ impl UnitState {
             arrive: 0,
             dig_in,
             last_friendly: None,
+            retreating: false,
         }
     }
 
@@ -438,6 +457,8 @@ impl World {
             province_manpower: Vec::new(),
             ai_library: Default::default(),
             end_date: None,
+            naval_battles: Vec::new(),
+            sunk_ships: Vec::new(),
         }
     }
 
@@ -462,6 +483,7 @@ impl World {
     pub fn set_params(&mut self, params: crate::Params) {
         let old = &self.params;
         let surprise = params.land_surprise - old.land_surprise;
+        let naval_surprise = params.naval_surprise - old.naval_surprise;
         let modifiers = [
             params.oil_modifier - old.oil_modifier,
             params.metal_modifier - old.metal_modifier,
@@ -477,6 +499,7 @@ impl World {
         let research = params.research_modifier - old.research_modifier;
         for c in self.countries.values_mut() {
             c.land_surprise += surprise;
+            c.naval_surprise += naval_surprise;
             c.research.modifier = (c.research.modifier + research).max(0.01);
             for x in &mut c.building_time {
                 *x += building_time;
@@ -751,7 +774,8 @@ impl World {
     /// Applies the commands of a technology's `effects` to `tag`: at the
     /// scenario start (`0x7261E0`) and when a project completes
     /// (`0x713490`, the event command executor, which runs every type).
-    /// Modelled so far: `allow_dig_in`, `surprise` for land battles,
+    /// Modelled so far: `allow_dig_in`, `surprise` for land and naval
+    /// battles, `min_positioning` / `max_positioning`,
     /// `tc_mod`, `tc_occupied_mod`, `relative_manpower` and
     /// `industrial_modifier` with `which = supplies` or `total` (each
     /// `+= value · 0.01`), `research_mod` (`+= value · 0.01f`, at least
@@ -781,6 +805,18 @@ impl World {
             "allow_dig_in" => country.allow_dig_in = true,
             "surprise" if which.eq_ignore_ascii_case("land") => {
                 country.land_surprise += (command.value.unwrap_or(0.0) * 0.01) as f32;
+            }
+            "surprise" if which.eq_ignore_ascii_case("naval") => {
+                country.naval_surprise += (command.value.unwrap_or(0.0) * 0.01) as f32;
+            }
+            // `0x490AA0` / `0x490A70`: `+= value` for the division type
+            // `which`, without limits (re/naval §2.4).
+            "min_positioning" | "max_positioning" if !which.trim().is_empty() => {
+                let k = usize::from(command.kind == "max_positioning");
+                country
+                    .positioning
+                    .entry(which.trim().to_ascii_lowercase())
+                    .or_insert([0.0; 2])[k] += command.value.unwrap_or(0.0) as f32;
             }
             // Event 0x193 without `which`: added (logistics.md §2).
             "tc_mod" => country.tc_bonus += (command.value.unwrap_or(0.0) * 0.01) as f32,

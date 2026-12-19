@@ -91,17 +91,7 @@ impl Combat {
     /// best of them takes over; otherwise only a stack that has just joined
     /// can, by ranking strictly higher.
     pub(super) fn muster(&self, world: &World, side: &mut BattleSide, stacks: &[usize]) {
-        if side.commander.is_some_and(|c| !stacks.contains(&c)) {
-            side.commander = None;
-        }
-        let anew = side.commander.is_none();
-        let candidates: Vec<usize> = stacks
-            .iter()
-            .copied()
-            .filter(|u| anew || !side.stacks.contains(u))
-            .collect();
-        self.promote_commander(world, side, &candidates);
-        side.stacks = stacks.to_vec();
+        muster(side, stacks, |u| self.leader(world, u));
     }
 
     /// The hourly commander update (`0x4BD860`, §2.4): `stacks` are the
@@ -109,57 +99,7 @@ impl Combat {
     /// has left, the side elects anew; a stack's leader takes over only if
     /// it ranks strictly higher, so ties keep the stack that came first.
     pub(super) fn elect_commander(&self, world: &World, side: &mut BattleSide, stacks: &[usize]) {
-        if side.commander.is_some_and(|c| !stacks.contains(&c)) {
-            side.commander = None;
-        }
-        self.promote_commander(world, side, stacks);
-    }
-
-    /// Makes each candidate in turn the commander if there is none or its
-    /// leader ranks strictly higher. The side's country follows the
-    /// commander when the commander has one.
-    fn promote_commander(&self, world: &World, side: &mut BattleSide, candidates: &[usize]) {
-        let rank = |u: usize| self.leader(world, u).rank;
-        for &u in candidates {
-            if side.commander.is_none_or(|c| rank(u) < rank(c)) {
-                side.commander = Some(u);
-                let leader = self.leader(world, u);
-                if !leader.country.is_empty() {
-                    side.country = Some(leader.country.clone());
-                }
-            }
-        }
-    }
-
-    /// The leader a side counts on for surprise (§3.7): the lowest
-    /// `10·rank − 2·[Trickster] − [Spotter] − 0.1·skill` over its stacks,
-    /// the first on ties.
-    fn surprise_leader<'w>(
-        &self,
-        world: &'w World,
-        stacks: &[usize],
-    ) -> Option<Cow<'w, LeaderState>> {
-        let mut best = None;
-        let mut lowest = 100_000f32;
-        for &u in stacks {
-            let leader = self.leader(world, u);
-            // The game stores the first two terms as f32, subtracts the rest
-            // in double precision and keeps the minimum as f32.
-            let mut score = f32::from(leader.rank) * 10.0;
-            if leader.has_trait(traits::TRICKSTER) {
-                score -= 2.0;
-            }
-            let mut score = f64::from(score);
-            if leader.has_trait(traits::SPOTTER) {
-                score -= 1.0;
-            }
-            score -= 0.1 * f64::from(world.leader_skill(&leader));
-            if score < f64::from(lowest) {
-                lowest = score as f32;
-                best = Some(leader);
-            }
-        }
-        best
+        elect_commander(side, stacks, |u| self.leader(world, u));
     }
 
     /// Who may be surprised and the chance in 1000 (`0x4B9500`, §3.7):
@@ -181,39 +121,141 @@ impl Combat {
             world.countries.get(tag)
         };
         let (a, d) = (country(true)?, country(false)?);
-        let mut s = (a.land_surprise - 1.0) * 100.0 - (d.land_surprise - 1.0) * 100.0;
-        let best_a = self.surprise_leader(world, attackers);
-        let best_d = self.surprise_leader(world, defenders);
-        let has = |l: &Option<Cow<LeaderState>>, t: u32| l.as_ref().is_some_and(|l| l.has_trait(t));
-        if let Some(l) = &best_a {
-            s += world.leader_skill(l);
+        let leader = |u: usize| self.leader(world, u);
+        surprise_odds(
+            world,
+            (a.land_surprise, d.land_surprise),
+            surprise_leader(world, attackers, leader),
+            surprise_leader(world, defenders, leader),
+        )
+    }
+}
+
+/// Stacks joining and leaving a side (§2.4, `0x4BD890`, `0x4BDCE0`) with
+/// `leader` giving each stack's leader: see [`Combat::muster`].
+pub(crate) fn muster<'w>(
+    side: &mut BattleSide,
+    stacks: &[usize],
+    leader: impl Fn(usize) -> Cow<'w, LeaderState>,
+) {
+    if side.commander.is_some_and(|c| !stacks.contains(&c)) {
+        side.commander = None;
+    }
+    let anew = side.commander.is_none();
+    let candidates: Vec<usize> = stacks
+        .iter()
+        .copied()
+        .filter(|u| anew || !side.stacks.contains(u))
+        .collect();
+    promote_commander(side, &candidates, &leader);
+    side.stacks = stacks.to_vec();
+}
+
+/// The hourly commander update (`0x4BD860`, §2.4) with `leader` giving
+/// each stack's leader: see [`Combat::elect_commander`].
+pub(crate) fn elect_commander<'w>(
+    side: &mut BattleSide,
+    stacks: &[usize],
+    leader: impl Fn(usize) -> Cow<'w, LeaderState>,
+) {
+    if side.commander.is_some_and(|c| !stacks.contains(&c)) {
+        side.commander = None;
+    }
+    promote_commander(side, stacks, &leader);
+}
+
+/// Makes each candidate in turn the commander if there is none or its
+/// leader ranks strictly higher. The side's country follows the
+/// commander when the commander has one.
+fn promote_commander<'w>(
+    side: &mut BattleSide,
+    candidates: &[usize],
+    leader: &impl Fn(usize) -> Cow<'w, LeaderState>,
+) {
+    let rank = |u: usize| leader(u).rank;
+    for &u in candidates {
+        if side.commander.is_none_or(|c| rank(u) < rank(c)) {
+            side.commander = Some(u);
+            let leader = leader(u);
+            if !leader.country.is_empty() {
+                side.country = Some(leader.country.clone());
+            }
         }
-        if has(&best_a, traits::TRICKSTER) {
+    }
+}
+
+/// The leader a side counts on for surprise (§3.7): the lowest
+/// `10·rank − 2·[Trickster] − [Spotter] − 0.1·skill` over its stacks,
+/// the first on ties.
+pub(crate) fn surprise_leader<'w>(
+    world: &World,
+    stacks: &[usize],
+    leader: impl Fn(usize) -> Cow<'w, LeaderState>,
+) -> Option<Cow<'w, LeaderState>> {
+    let mut best = None;
+    let mut lowest = 100_000f32;
+    for &u in stacks {
+        let leader = leader(u);
+        // The game stores the first two terms as f32, subtracts the rest
+        // in double precision and keeps the minimum as f32.
+        let mut score = f32::from(leader.rank) * 10.0;
+        if leader.has_trait(traits::TRICKSTER) {
+            score -= 2.0;
+        }
+        let mut score = f64::from(score);
+        if leader.has_trait(traits::SPOTTER) {
+            score -= 1.0;
+        }
+        score -= 0.1 * f64::from(world.leader_skill(&leader));
+        if score < f64::from(lowest) {
+            lowest = score as f32;
+            best = Some(leader);
+        }
+    }
+    best
+}
+
+/// The odds of [`Combat::surprise_odds`] from the two side countries'
+/// surprise values (`(attackers, defenders)`: land `country[32]`, naval
+/// `country[33]`) and each side's surprise leader.
+pub(crate) fn surprise_odds(
+    world: &World,
+    surprise: (f32, f32),
+    best_a: Option<Cow<LeaderState>>,
+    best_d: Option<Cow<LeaderState>>,
+) -> Option<(bool, i64)> {
+    let mut s = (surprise.0 - 1.0) * 100.0 - (surprise.1 - 1.0) * 100.0;
+    let has = |l: &Option<Cow<LeaderState>>, t: u32| l.as_ref().is_some_and(|l| l.has_trait(t));
+    if let Some(l) = &best_a {
+        s += world.leader_skill(l);
+    }
+    if has(&best_a, traits::TRICKSTER) {
+        s += SURPRISE_TRAIT;
+    }
+    if let Some(l) = &best_d {
+        s -= world.leader_skill(l);
+    }
+    if has(&best_d, traits::TRICKSTER) {
+        s -= SURPRISE_TRAIT;
+    }
+    let (attacking, chance) = if s < 0.0 {
+        if has(&best_a, traits::SPOTTER) {
             s += SURPRISE_TRAIT;
         }
-        if let Some(l) = &best_d {
-            s -= world.leader_skill(l);
-        }
-        if has(&best_d, traits::TRICKSTER) {
+        (true, -s)
+    } else if s > 0.0 {
+        if has(&best_d, traits::SPOTTER) {
             s -= SURPRISE_TRAIT;
         }
-        let (attacking, chance) = if s < 0.0 {
-            if has(&best_a, traits::SPOTTER) {
-                s += SURPRISE_TRAIT;
-            }
-            (true, -s)
-        } else if s > 0.0 {
-            if has(&best_d, traits::SPOTTER) {
-                s -= SURPRISE_TRAIT;
-            }
-            (false, s)
-        } else {
-            return None;
-        };
-        // Rounded half to even, like the x87 in its default mode.
-        Some((attacking, chance.round_ties_even() as i64))
-    }
+        (false, s)
+    } else {
+        return None;
+    };
+    // Rounded half to even, like the x87 in its default mode.
+    Some((attacking, chance.round_ties_even() as i64))
+}
 
+impl Combat {
     /// Rolls surprise (first hour only) and marks the side caught; one roll
     /// of `rng` whenever [`Combat::surprise_odds`] gives odds, even hopeless
     /// ones.
@@ -756,10 +798,10 @@ mod tests {
         let b = Battle::new(1, vec![a], 0);
         // Total damage taken by each side in one hour of fire, from the same
         // rolls (the multipliers use none).
-        let damage = |event: Option<CombatEvent>| {
+        let damage_with = |event: Option<CombatEvent>, seed: u64| {
             let mut att = combat.fighters(&world, &[a], &[d], &b, true);
             let mut def = combat.fighters(&world, &[d], &[a], &b, false);
-            let mut rng = Rng::new(5);
+            let mut rng = Rng::new(seed);
             Combat::fire(&Params::default(), &att, &mut def, true, event, &mut rng);
             Combat::fire(&Params::default(), &def, &mut att, false, event, &mut rng);
             let sum = |side: &[super::super::Fighter], hq: bool| {
@@ -769,8 +811,12 @@ mod tests {
             };
             [sum(&att, false), sum(&def, false), sum(&def, true)]
         };
+        // A seed whose hour of fire hits both sides and the headquarters.
+        let hit_all = |d: &[(f32, f32); 3]| d.iter().all(|x| x.0 > 0.0);
+        let seed = (1..1000).find(|&s| hit_all(&damage_with(None, s))).unwrap();
+        let damage = |event| damage_with(event, seed);
         let base = damage(None);
-        assert!(base[0].0 > 0.0 && base[1].0 > 0.0 && base[2].0 > 0.0);
+        assert!(hit_all(&base));
         // Headquarters lose no strength but to a breakthrough.
         assert_eq!(base[2].1, 0.0);
         for e in CombatEvent::ALL {

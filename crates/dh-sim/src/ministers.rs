@@ -6,7 +6,8 @@
 //! at 1, the rest at 0, and most are then kept within 0.01..=10. Only the
 //! modifiers the simulation uses are kept: production, resources and
 //! money, population growth, transport capacity, supply consumption,
-//! leader skill, land speed, dissent, the per-type unit and brigade
+//! leader skill, land speed, dissent, naval detection (kept within
+//! 0.01..=10 like the other multipliers, assumed), the per-type unit and brigade
 //! tables (time, cost, organisation, morale, attack, defence), the time
 //! and cost of province buildings and of research by category.
 
@@ -55,6 +56,9 @@ pub struct MinisterModifiers {
     pub dissent: f32,
     pub tc: f32,
     pub supply_consumption: f32,
+    /// Naval detection multiplier (`detection which = navy`, `+0x13C60`,
+    /// re/naval §3.2).
+    pub naval_detection: f32,
     /// By division / brigade type: time, cost, organisation, morale,
     /// attack, defence.
     pub divisions: BTreeMap<String, [f32; 6]>,
@@ -90,6 +94,7 @@ impl Default for MinisterModifiers {
             dissent: 1.0,
             tc: 1.0,
             supply_consumption: 1.0,
+            naval_detection: 1.0,
             divisions: BTreeMap::new(),
             brigades: BTreeMap::new(),
             buildings: [[1.0; 2]; 11],
@@ -246,6 +251,7 @@ impl MinisterModifiers {
             "dissent" => self.dissent += v,
             "tc_mod" => self.tc += v,
             "supply_consumption" => self.supply_consumption += v,
+            "detection" if which == Some("navy") => self.naval_detection += v,
             _ => {}
         }
     }
@@ -270,6 +276,7 @@ impl MinisterModifiers {
             &mut self.dissent,
             &mut self.tc,
             &mut self.supply_consumption,
+            &mut self.naval_detection,
         ] {
             c(x);
         }

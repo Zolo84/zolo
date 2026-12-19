@@ -190,7 +190,10 @@ fn battle_starts_before_entering_a_defended_province() {
 /// The worked example of `docs/spec/land-combat.md` §6: V. Armeekorps attacks
 /// 8ème Armée in Strasbourg across the Rhine and into the Maginot forts. The
 /// spec's own simulation (no night, 2000 runs) has the attackers break off in
-/// every run, after 11–24 hours (mean 15.5). Like the example it assumes no
+/// every run, after 11–24 hours (mean 15.5) — with the random damage ranges
+/// of `misc.txt` as they are written; the game adds one to each (§8.1: ORG
+/// and STR `1 + rand() % 3` instead of `% 2`), which makes the attack
+/// break off sooner, after about 12 hours on average. Like the example it assumes no
 /// leaders, no command-limit penalty, no surprise and no combat events,
 /// dig-in 0 and dissent 0 (both sides have neither in the 1936 scenario).
 #[test]
@@ -244,7 +247,7 @@ fn strasbourg_attack_breaks_off_like_the_spec_example() {
         hours.iter().max().unwrap_or(&0)
     );
     assert!(broke_off >= 190);
-    assert!((12.0..=20.0).contains(&mean), "mean {mean}");
+    assert!((9.0..=15.0).contains(&mean), "mean {mean}");
 }
 
 /// Berlin connects to the German capital; a lone captured Paris does not.
@@ -472,7 +475,7 @@ fn strasbourg_attack_with_command_limits() {
     );
     assert_eq!(broke_off + held, runs);
     // Both sides hit far less often, so the attack holds on longer than
-    // without the penalty (mean 15.5 h), but still breaks off.
+    // without the penalty (mean about 12 h), but still breaks off.
     assert!(broke_off >= 190);
     assert!((35.0..=70.0).contains(&mean), "mean {mean}");
 }
@@ -2938,4 +2941,258 @@ fn a_year_of_1936_ai_production() {
     assert!(!e.stats.commands_unmodelled.contains_key("ai"));
     assert!(built.values().sum::<i64>() > 0);
     assert!(!buildings.is_empty());
+}
+
+/// The worked example of `re/naval` §4: ITA's "11a Squadra di Marina"
+/// (three heavy cruisers and a transport) enters the sea zone of Freetown
+/// and attacks ENG's "Africa Station" (two light cruisers, two
+/// destroyers) standing there, in clear daylight without admirals. Checks
+/// what does not depend on the rolls: the doctrine bounds of positioning,
+/// the distances each side wants (0.216, 0.126), the composition (0 and
+/// 1), the battle distance at the start (0.2115) and as the British close
+/// in (0.18113, 0.15623, 0.13581, 0.126), positioning 25.5 % vs 55 % in
+/// the first hour and which ships are in range in the first hours; then
+/// prints how one run ends.
+#[test]
+fn naval_battle_of_the_worked_example() {
+    use dh_sim::naval::fleet;
+    use dh_sim::NavalWarfare;
+    let Some((ctx, scenario)) = load() else {
+        return;
+    };
+    let ctx = Arc::new(ctx);
+    let vfs = game_vfs().unwrap();
+    let (mut world, _) = World::from_scenario(&scenario);
+    world.load_misc(&vfs).unwrap();
+    assert!(world.load_techs(&vfs).is_empty());
+    let find = |world: &World, name: &str| {
+        world
+            .units
+            .iter()
+            .position(|u| u.unit.name == name)
+            .unwrap()
+    };
+    let (ita, eng) = (
+        find(&world, "11a Squadra di Marina"),
+        find(&world, "Africa Station"),
+    );
+    // Doctrines 8020, 8050 and 8120: cruisers 0.3..=0.6, destroyers
+    // 0.2..=0.5, transports keep 0.1..=0.2.
+    for tag in ["ITA", "ENG"] {
+        let c = &world.countries[tag];
+        for kind in ["heavy_cruiser", "light_cruiser"] {
+            let [lo, hi] = c.positioning[kind];
+            assert!(
+                (lo - 0.2).abs() < 1e-6 && (hi - 0.4).abs() < 1e-6,
+                "{tag} {kind}"
+            );
+        }
+        let [lo, hi] = c.positioning["destroyer"];
+        assert!((lo - 0.1).abs() < 1e-6 && (hi - 0.3).abs() < 1e-6, "{tag}");
+        assert!(!c.positioning.contains_key("transport"));
+    }
+    // Freetown's sea zone; the Italians arrive under way.
+    let zone = ctx.province(988).unwrap().port_sea;
+    assert_eq!(zone, 2293);
+    world.units[ita].unit.location = Some(zone);
+    world.units[ita].route.push_back(988);
+    world.units[eng].unit.location = Some(zone);
+    world.add_war("ITA", "ENG");
+    assert!(world.ready_to_attack(&ctx, ita, eng));
+    assert!(!world.ready_to_attack(&ctx, eng, ita));
+
+    let mut naval = NavalWarfare::new(ctx.clone());
+    naval.night = false;
+    let a = naval.side_ships(&world, &[ita]);
+    let d = naval.side_ships(&world, &[eng]);
+    let close = |x: f32, y: f32| (x - y).abs() < 1e-5;
+    assert!(close(fleet::desired_distance(&a, &d), 0.216));
+    assert!(close(fleet::desired_distance(&d, &a), 0.126));
+    let comp = |s: &[Vec<fleet::ShipInfo>]| {
+        let (sc, ca) = fleet::screens_and_capitals(s);
+        fleet::composition(sc, ca, 1.0)
+    };
+    assert_eq!((comp(&a), comp(&d)), (0.0, 1.0));
+    let (speed_a, speed_d) = (fleet::average_speed(&a), fleet::average_speed(&d));
+    assert!(close(speed_a, 22.25) && close(speed_d, 24.0));
+    assert_eq!(naval.positioning_bounds(&world, &[ita]), (0.25, 0.5));
+    let (lo, hi) = naval.positioning_bounds(&world, &[eng]);
+    assert!(close(lo, 0.25) && close(hi, 0.55));
+
+    let mut rng = dh_sim::Rng::new(1);
+    let i = naval.start_battle(&mut world, ita, eng, &mut rng);
+    let mut battle = world.naval_battles.remove(i);
+    assert!(close(battle.distance, 0.2115), "{}", battle.distance);
+    assert!(close(battle.side(true).positioning, 0.25));
+    assert!(close(battle.side(false).positioning, 0.55));
+
+    // The British have the initiative (t = 0.5 · (22.25 − 24)) and close in
+    // to their 0.126; the Italians' wish times their composition is 0.
+    let t = fleet::initiative(speed_a, speed_d, 0.0, 0.0, 0);
+    let mut b = battle.distance;
+    let mut steps = Vec::new();
+    for _ in 0..4 {
+        b = fleet::distance_step(b, 0.0, 0.126, t, false);
+        steps.push(b);
+    }
+    for (b, want) in steps.iter().zip([0.18113, 0.15623, 0.13581, 0.126]) {
+        assert!((b - want).abs() < 5e-5, "{steps:?}");
+    }
+    // Who is in range: hour 1 every cruiser of ITA and Leander alone of
+    // ENG, Carlisle from hour 2, the destroyers from hour 3.
+    let range = |u: usize| -> Vec<f32> { d_ranges(&naval, &world, u) };
+    fn d_ranges(naval: &NavalWarfare, world: &World, u: usize) -> Vec<f32> {
+        naval.side_ships(world, &[u])[0]
+            .iter()
+            .map(|s| s.distance)
+            .collect()
+    }
+    let firing =
+        |u: usize, b: f32| -> Vec<bool> { range(u).iter().map(|&r| r - b > -0.0001).collect() };
+    assert_eq!(firing(ita, steps[0]), [true, true, true, false]);
+    assert_eq!(firing(eng, steps[0]), [true, false, false, false]);
+    assert_eq!(firing(eng, steps[1]), [true, true, false, false]);
+    assert_eq!(firing(eng, steps[2]), [true, true, true, true]);
+
+    // The first hour as the battle runs it.
+    let mut world_run = world.clone();
+    naval.hour(&mut world_run, &mut battle, &mut rng);
+    assert!((battle.distance - 0.18113).abs() < 5e-5);
+    assert!(close(battle.side(true).positioning, 0.255));
+    assert!(close(battle.side(false).positioning, 0.55));
+    // Then to its end; damage, sinkings and the outcome depend on the rolls.
+    while !battle.over() && battle.hours < 500 {
+        naval.hour(&mut world_run, &mut battle, &mut rng);
+    }
+    let state = |u: usize| -> String {
+        world_run.units[u]
+            .unit
+            .divisions
+            .iter()
+            .map(|d| {
+                format!(
+                    "{} {:.0}/{:.0}",
+                    d.name,
+                    d.strength.unwrap_or(100.0),
+                    d.organisation.unwrap_or(0.0)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    eprintln!(
+        "example battle (seed 1): {} hours, attackers left {}, defenders left {}, sunk {:?}\n  ITA: {}\n  ENG: {}",
+        battle.hours,
+        battle.side(true).left,
+        battle.side(false).left,
+        world_run
+            .sunk_ships
+            .iter()
+            .map(|s| s.ship.name.as_str())
+            .collect::<Vec<_>>(),
+        state(ita),
+        state(eng)
+    );
+}
+
+/// A month of naval war in the Mediterranean in 1936: Italy declares war
+/// on Britain, and the Italian squadrons in Taranto, La Spezia, Tripoli,
+/// the Sicilian Gap and Sicily as well as the British Mediterranean Fleet
+/// and 1st Submarine Squadron from Alexandria all sail for the sea zone of
+/// the Sicilian Gap. Nothing may panic; prints the battles and sinkings.
+#[test]
+fn a_month_of_naval_war_in_the_mediterranean() {
+    use dh_sim::NavalWarfare;
+    let Some((ctx, scenario)) = load() else {
+        return;
+    };
+    let ctx = Arc::new(ctx);
+    let vfs = game_vfs().unwrap();
+    let (mut world, _) = World::from_scenario(&scenario);
+    world.load_misc(&vfs).unwrap();
+    world.load_leaders(&vfs).unwrap();
+    world.load_techs(&vfs);
+    world.set_continents(&ctx);
+    world.declare_war("ITA", "ENG", dh_sim::WarFlags::EVENT);
+    assert!(world.at_war("ITA", "ENG"));
+    let zone = ctx.province(525).unwrap().port_sea;
+    let fleets: Vec<usize> = (0..world.units.len())
+        .filter(|&i| {
+            let u = &world.units[i];
+            u.unit.branch == dh_data::Branch::Naval
+                && ((u.owner == "ITA" && u.unit.location != Some(1033))
+                    || (u.owner == "ENG" && u.unit.location == Some(906)))
+        })
+        .collect();
+    let mut sailing = 0;
+    for &f in &fleets {
+        match March::order(&ctx, &mut world, f, zone) {
+            Ok(_) => sailing += 1,
+            Err(e) => eprintln!("{}: {e}", world.units[f].unit.name),
+        }
+    }
+    let ships = |world: &World, tag: &str| -> usize {
+        fleets
+            .iter()
+            .filter(|&&f| world.units[f].owner == tag)
+            .map(|&f| world.units[f].unit.divisions.len())
+            .sum()
+    };
+    let before = (ships(&world, "ITA"), ships(&world, "ENG"));
+    let mut sim = Simulation::new(world, 1936);
+    sim.add_system(dh_sim::WeatherSystem::new(ctx.clone()));
+    sim.add_system(NavalWarfare::new(ctx.clone()));
+    sim.add_system(March::new(ctx.clone()));
+    let mut most = 0;
+    for _ in 0..30 * 24 {
+        sim.tick();
+        most = most.max(sim.world.naval_battles.len());
+        for b in &sim.world.naval_battles {
+            assert!(ctx.province(b.province).unwrap().is_water());
+            assert!(b.distance >= 0.01 && b.distance <= 2.0);
+            for s in &b.sides {
+                assert!((0.0..=1.0).contains(&s.positioning));
+            }
+        }
+    }
+    let naval = sim.system::<NavalWarfare>().unwrap();
+    let after = (ships(&sim.world, "ITA"), ships(&sim.world, "ENG"));
+    eprintln!(
+        "{sailing}/{} fleets sailed for {zone}; {} naval battles ended ({} going at once at most, {} still on), \
+         ships ITA {} → {}, ENG {} → {}; sunk: {}",
+        fleets.len(),
+        naval.results.len(),
+        most,
+        sim.world.naval_battles.len(),
+        before.0,
+        after.0,
+        before.1,
+        after.1,
+        sim.world
+            .sunk_ships
+            .iter()
+            .map(|s| format!("{} {} ({})", s.owner, s.ship.name, s.by.as_deref().unwrap_or("-")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for r in &naval.results {
+        eprintln!(
+            "  battle in {} from hour {}: {} h, attacker won {:?}, sunk {:?}",
+            r.province, r.started, r.hours, r.attacker_won, r.sunk
+        );
+    }
+    assert_eq!(
+        sim.world.sunk_ships.len(),
+        naval
+            .results
+            .iter()
+            .map(|r| r.sunk[0] + r.sunk[1])
+            .sum::<usize>()
+            + sim
+                .world
+                .naval_battles
+                .iter()
+                .map(|b| b.sunk[0] + b.sunk[1])
+                .sum::<usize>()
+    );
 }

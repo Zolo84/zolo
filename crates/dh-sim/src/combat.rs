@@ -587,9 +587,11 @@ impl Combat {
         if alive.is_empty() {
             return;
         }
+        // The shot's rolls are the game's `rand() % n` (`0x4FF2F0`).
+        let rand = |rng: &mut Rng, n: u32| if n == 0 { 0 } else { rng.rand15() % n };
         let stochastic = |x: f32, rng: &mut Rng| {
             let whole = x.trunc();
-            whole as u32 + u32::from(rng.below(100) < ((x - whole) * 100.0).round() as u32)
+            whole as u32 + u32::from(rand(rng, 100) < ((x - whole) * 100.0).round() as u32)
         };
         for s in shooters.iter().filter(|s| s.org >= params::MIN_ORG_TO_FIRE) {
             let mut t = alive[rng.below(alive.len() as u32) as usize];
@@ -624,7 +626,7 @@ impl Combat {
                 } else {
                     p.ground_defence_efficiency * p.evade_without_defences
                 };
-                if rng.below(100) < (evade.min(99.0)) as u32 {
+                if rand(rng, 100) < (evade.min(99.0)) as u32 {
                     continue;
                 }
                 let (org_range, str_range) = if hard_on_soft {
@@ -632,8 +634,13 @@ impl Combat {
                 } else {
                     (p.org_range, p.str_range)
                 };
-                let mut org = p.org_min + rng.below(org_range) as f32;
-                let mut str = p.str_min + rng.below(str_range) as f32;
+                // The misc reader stores the four ranges as `ftol(value) + 1`
+                // (`0x78A490..0x78A4D4` into `0x877214` / `0x877218` /
+                // `0x877220` / `0x877224`), which the shot reads as the
+                // moduli of its `rand() %` (`0x4FF3E2`, `0x4FF447`,
+                // `0x4FF44D`; `0x4FF4A8`, `0x4FF4C0`): vanilla 3, 5, 3, 2.
+                let mut org = p.org_min + rand(rng, org_range + 1) as f32;
+                let mut str = p.str_min + rand(rng, str_range + 1) as f32;
                 str *= str_taken;
                 org *= org_taken;
                 org *= firepower;

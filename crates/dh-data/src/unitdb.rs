@@ -199,6 +199,10 @@ pub struct UnitDb {
     /// The division type standing for each real type (`0xDBD5C2`): the
     /// one marked `<real type> = yes`, else the first of that real type.
     pub representative: BTreeMap<usize, String>,
+    /// Brigade types marked `cag = yes` in `brigade_types.txt` (the
+    /// subtype flag `0xDBFFEA`): a ship with one counts as a carrier with
+    /// its air group (`+0x2FC`, re/naval §1.2).
+    pub cag_brigades: std::collections::BTreeSet<String>,
 }
 
 fn branch_of_index(index: usize) -> Branch {
@@ -298,6 +302,14 @@ impl UnitDb {
                 Some(t) if t == "air" => Branch::Air,
                 _ => Branch::Naval,
             };
+            if field
+                .value
+                .as_block()
+                .and_then(|b| b.get_bool("cag"))
+                .unwrap_or(false)
+            {
+                db.cag_brigades.insert(name.clone());
+            }
             let file = format!("db/units/brigades/{name}.txt");
             let models = load_script(vfs, &file, warnings)
                 .map(|r| models_in(&r))
@@ -312,6 +324,33 @@ impl UnitDb {
             );
         }
         Ok(db)
+    }
+
+    /// Whether a division carries an air group: one of its brigades (within
+    /// the type's limit) is a `cag = yes` type (`+0x2FC`, re/naval §1.2).
+    pub fn has_cag(&self, division: &Division) -> bool {
+        let max = self
+            .divisions
+            .get(&division.kind)
+            .map_or(usize::MAX, |c| c.max_brigades);
+        division
+            .brigades
+            .iter()
+            .take(max)
+            .any(|b| self.cag_brigades.contains(&b.kind))
+    }
+
+    /// The real type of a division type (its `#ID`, `+0x134`): from
+    /// `division_types.txt` when loaded, else its own index in
+    /// [`DIVISION_TYPES`]; `usize::MAX` when unknown.
+    pub fn real_type(&self, kind: &str) -> usize {
+        match self.division_types.get(kind) {
+            Some(t) if t.real < DIVISION_TYPES.len() => t.real,
+            _ => DIVISION_TYPES
+                .iter()
+                .position(|t| *t == kind)
+                .unwrap_or(usize::MAX),
+        }
     }
 
     /// The model a scenario index refers to; out of range or negative means model 0.

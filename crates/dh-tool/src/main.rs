@@ -30,7 +30,8 @@ USAGE:
   dh-tool route     <game-dir> <from-id> <to-id> [--mod <dir>]
                                                       shortest land route (old distance model, impassable links avoided)
   dh-tool march     <game-dir> <scenario.eug> <unit name> <to-id> [--war TAG] [--mod <dir>]
-                                                      march a land unit (the scenario's events running) and print its progress
+                                                      march a land unit or sail a fleet (the scenario's events running)
+                                                      and print its progress, battles included
   dh-tool sim       <game-dir> <scenario.eug> [--days N] [--mod <dir>]
                                                       load a scenario and run the headless simulation
 
@@ -523,6 +524,7 @@ fn march(args: &Args) -> Result<(), String> {
     let mut last = route[0];
     sim.add_system(dh_sim::Engage);
     sim.add_system(dh_sim::Combat::new(ctx.clone(), &scenario));
+    sim.add_system(dh_sim::NavalWarfare::new(ctx.clone()));
     sim.add_system(research);
     let limit = sim.world.hour + 24 * 365;
     while !sim.world.units[index].route.is_empty() {
@@ -535,7 +537,49 @@ fn march(args: &Args) -> Result<(), String> {
             break;
         }
         let before: Vec<u32> = sim.world.battles.iter().map(|b| b.province).collect();
+        let at_sea = sim.world.in_naval_battle(index);
+        let sunk = sim.world.sunk_ships.len();
         sim.tick();
+        for s in &sim.world.sunk_ships[sunk..] {
+            println!(
+                "  {}  {} ({}) sunk in {}{}",
+                sim.date(),
+                s.ship.name,
+                s.owner,
+                pname(s.province),
+                s.by.as_deref()
+                    .map(|c| format!(" by {c}"))
+                    .unwrap_or_default()
+            );
+        }
+        match (at_sea, sim.world.in_naval_battle(index)) {
+            (false, true) => {
+                let b = sim
+                    .world
+                    .naval_battles
+                    .iter()
+                    .find(|b| b.sides.iter().any(|s| s.base.stacks.contains(&index)))
+                    .unwrap();
+                println!(
+                    "  {}  naval battle in {} ({} against {}, distance {:.3})",
+                    sim.date(),
+                    pname(b.province),
+                    b.side(true).base.country.as_deref().unwrap_or("?"),
+                    b.side(false).base.country.as_deref().unwrap_or("?"),
+                    b.distance
+                );
+            }
+            (true, false) => {
+                let u = &sim.world.units[index];
+                println!(
+                    "  {}  naval battle over: {} ships left{}",
+                    sim.date(),
+                    u.unit.divisions.len(),
+                    if u.retreating { ", withdrawing" } else { "" }
+                );
+            }
+            _ => {}
+        }
         for b in sim
             .world
             .battles

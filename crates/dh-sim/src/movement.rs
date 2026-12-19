@@ -1,5 +1,8 @@
 //! Land movement (`docs/spec/land-movement.md`): hop time between adjacent
 //! provinces, stack speed, and route finding with the game's land cost.
+//! Fleets have their own hop time and naval routes (`re/naval` §3.1,
+//! map-distances.md §7.2: [`MoveContext::naval_hop_hours`],
+//! [`MoveContext::naval_route`]).
 //!
 //! Not modelled yet (fixed at their neutral values): night (off in the
 //! shipped game), country speed multiplier and difficulty (1.0), missions,
@@ -100,6 +103,12 @@ pub struct ProvinceInfo {
     pub continent: u8,
     /// `Port Allowed` (the province's port flag `+0x46A`).
     pub port: bool,
+    /// `Port Seazone`: the sea zone a coastal province's port opens on (0:
+    /// none). Naval routes may pass through such provinces
+    /// (map-distances.md §7.2).
+    pub port_sea: u32,
+    /// In the `Lake` area (`0x1C5`), which naval routes avoid.
+    pub lake: bool,
     /// On the continent Africa or in a region of
     /// [`crate::revolt::RELIEF_REGIONS`] (`Continent`, `Region`): a
     /// province outside its holder's national ones has 30 points less
@@ -252,6 +261,8 @@ impl MoveContext {
                 rare_materials: amount("rare materials"),
                 continent,
                 port: num("port allowed").is_some_and(|v| v != 0),
+                port_sea: num("port seazone").map_or(0, |v| u32::try_from(v).unwrap_or(0)),
+                lake: f("area").is_some_and(|a| a.eq_ignore_ascii_case("lake")),
                 revolt_relief: crate::revolt::revolt_relief(
                     f("continent").unwrap_or(""),
                     f("region").unwrap_or(""),
@@ -444,6 +455,111 @@ impl MoveContext {
             |p| self.distance(p, to).unwrap_or(0.0) * 0.012,
         )
     }
+}
+
+impl MoveContext {
+    /// Hours a fleet takes from `from` to the neighbouring `to`
+    /// (`0x430E30`, fleet branch; re/naval §3.1). `ships` set the speed
+    /// (the slowest, at most 200 km/h, times `speed_factor`: 1 plus the
+    /// owner's `MOVE_SPEED` difficulty modifier). Leaving or entering a
+    /// port — exactly one end is open sea (terrain 8) — takes `100 / v`
+    /// hours whatever the distance; otherwise `max(1, km / v)`, the
+    /// distance times `no_fuel` when given (a human's fleet without fuel,
+    /// `combat[210]`). Weather, night, organisation and terrain play no
+    /// part. Missions (attack, support attack, naval scramble) are not
+    /// modelled. `None` without a speed or a distance.
+    pub fn naval_hop_hours(
+        &self,
+        ships: &[Division],
+        from: u32,
+        to: u32,
+        speed_factor: f32,
+        no_fuel: Option<f32>,
+    ) -> Option<u32> {
+        let v = fleet_speed(&self.units, ships) * speed_factor;
+        if v <= 0.0 {
+            return None;
+        }
+        let open_sea = |p: u32| {
+            self.province(p)
+                .is_some_and(|i| i.terrain == terrain::OCEAN)
+        };
+        if open_sea(from) != open_sea(to) {
+            return Some((100.0 / v) as u32);
+        }
+        let mut d = (self.distance(from, to)? * 100.0).max(1.0);
+        if let Some(k) = no_fuel {
+            d *= k;
+        }
+        Some(((d / v) as u32).max(1))
+    }
+
+    /// Whether naval routes may use province `p` (`0x4325F0`, `0x432640`):
+    /// water or a coastal province with a port sea zone, never a lake.
+    pub fn naval_node(&self, p: u32) -> bool {
+        self.province(p)
+            .is_some_and(|i| !i.lake && (i.is_water() || i.port_sea != 0))
+    }
+
+    /// Naval route with the game's naval step cost (map-distances.md §7.2):
+    /// a step joins two naval nodes of which at least one is water and
+    /// costs the distance times the destination's terrain factor, plus 0.5
+    /// across a river and 0.75 across a strait or canal; the heuristic is
+    /// the remaining distance times 0.002 from water and 0.012 from land.
+    /// `can_use_port` decides which coastal provinces (ports) a fleet may
+    /// pass through or end in; impassable links are never used. The costs
+    /// the game adds only when it routes a real unit (+0.1, +10) are not
+    /// known and left out.
+    pub fn naval_route(
+        &self,
+        from: u32,
+        to: u32,
+        mut can_use_port: impl FnMut(u32) -> bool,
+    ) -> Option<Path> {
+        if from == to || from == 0 || to == 0 || !self.naval_node(to) {
+            return None;
+        }
+        let water = |p: u32| self.province(p).is_some_and(ProvinceInfo::is_water);
+        dh_map::shortest_path(
+            &self.adjacency,
+            from,
+            to,
+            |cur, link| {
+                let p = self.province(link.to)?;
+                if link.kind == AdjKind::Impassable
+                    || !self.naval_node(link.to)
+                    || !(water(cur) || p.is_water())
+                    || (!p.is_water() && !can_use_port(link.to))
+                {
+                    return None;
+                }
+                let mut k = self.terrain_move[p.terrain as usize] as f32;
+                if k <= 1e-5 {
+                    k = 1.0;
+                }
+                let mut c = self.distance(cur, link.to)? * k;
+                c += match link.kind {
+                    AdjKind::River => 0.5,
+                    AdjKind::Sea | AdjKind::Canal => 0.75,
+                    _ => 0.0,
+                };
+                Some(c)
+            },
+            |p| {
+                let k = if water(p) { 0.002 } else { 0.012 };
+                self.distance(p, to).unwrap_or(0.0) * k
+            },
+        )
+    }
+}
+
+/// A fleet's speed (`0x516C90` without the difficulty factor): its slowest
+/// ship's `maxspeed`, at most 200 km/h; 200 for an empty fleet.
+pub fn fleet_speed(units: &UnitDb, ships: &[Division]) -> f32 {
+    ships
+        .iter()
+        .map(|d| units.division_stats(d).map_or(0.0, |s| s.max_speed) as f32)
+        .fold(200.0f32, f32::min)
 }
 
 #[cfg(test)]

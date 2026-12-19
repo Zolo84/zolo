@@ -2,11 +2,17 @@
 //!
 //! A stack stores the hour it left its province and the hour it reaches the
 //! next one on its route (spec §5.2); the hop time is fixed when the hop starts.
+//!
+//! Fleets sail the same way along naval routes with naval hop times
+//! (re/naval §3.1, [`MoveContext::naval_hop_hours`]); they take no
+//! provinces and wait while they fight a naval battle (assumed: the notes
+//! do not say whether a fleet in battle sails on).
 
 use crate::combat::TERRAIN_TRAITS;
 use crate::movement::{MoveConditions, MoveContext};
 use crate::{Rng, System, World};
 use dh_data::leaders::traits;
+use dh_data::Branch;
 use std::sync::Arc;
 
 /// An arrival, for logging.
@@ -40,9 +46,13 @@ impl March {
         let unit = world.units.get(index).ok_or("no such unit")?;
         let from = unit.unit.location.ok_or("unit has no location")?;
         let tag = unit.controller().to_owned();
-        let path = ctx
-            .land_route(from, target, |p| world.can_enter(&tag, Some(from), p))
-            .ok_or_else(|| format!("no land route from {from} to {target}"))?;
+        let path = if unit.unit.branch == Branch::Naval {
+            ctx.naval_route(from, target, |p| world.can_use_port(&tag, p))
+                .ok_or_else(|| format!("no naval route from {from} to {target}"))?
+        } else {
+            ctx.land_route(from, target, |p| world.can_enter(&tag, Some(from), p))
+                .ok_or_else(|| format!("no land route from {from} to {target}"))?
+        };
         let unit = &mut world.units[index];
         unit.route = path.provinces[1..].iter().copied().collect();
         unit.depart = world.hour;
@@ -52,10 +62,19 @@ impl March {
         Ok(path.provinces)
     }
 
-    fn next_hop_hours(ctx: &MoveContext, world: &World, index: usize) -> Option<u32> {
+    pub(crate) fn next_hop_hours(ctx: &MoveContext, world: &World, index: usize) -> Option<u32> {
         let unit = &world.units[index];
         let from = unit.unit.location?;
         let next = *unit.route.front()?;
+        if unit.unit.branch == Branch::Naval {
+            // Only a human's fleet out of fuel (and not withdrawing) is
+            // slowed (`0x51A230`, `combat[210]`).
+            let human = world.player.as_deref() == Some(unit.controller());
+            let no_fuel =
+                (human && !unit.retreating && unit.unit.divisions.iter().any(|d| d.no_fuel))
+                    .then_some(world.params.no_fuel_travel);
+            return ctx.naval_hop_hours(&unit.unit.divisions, from, next, 1.0, no_fuel);
+        }
         let link = ctx.adjacency.link(from, next)?;
         let hostile = world
             .controller
@@ -116,11 +135,19 @@ impl System for March {
     fn on_hour(&mut self, world: &mut World, _rng: &mut Rng) {
         let hour = world.hour;
         for i in 0..world.units.len() {
+            let naval = world.units[i].unit.branch == Branch::Naval;
+            if naval && !world.units[i].route.is_empty() && world.in_naval_battle(i) {
+                // A fleet in battle holds its course: the hop waits.
+                let unit = &mut world.units[i];
+                unit.arrive = unit.arrive.max(hour) + 1;
+                unit.depart += 1;
+                continue;
+            }
             while !world.units[i].route.is_empty() && hour >= world.units[i].arrive {
                 // A stack cannot enter a province while enemy land units hold it.
                 let next = world.units[i].route[0];
                 let tag = world.units[i].controller().to_owned();
-                if world.enemy_land_units(&tag, next).next().is_some() {
+                if !naval && world.enemy_land_units(&tag, next).next().is_some() {
                     break;
                 }
                 let unit = &mut world.units[i];
@@ -137,14 +164,17 @@ impl System for March {
                 // spec has not located that code, land-movement.md §11): a
                 // capture in battle (PROVCHANGECONTROL with `+0x12 = 0`,
                 // diplomacy.md §5.1).
-                if world
-                    .controller
-                    .get(&next)
-                    .is_some_and(|c| world.at_war(&tag, c))
+                if !naval
+                    && world
+                        .controller
+                        .get(&next)
+                        .is_some_and(|c| world.at_war(&tag, c))
                 {
                     world.change_control(next, &tag, true);
                 }
                 if world.units[i].route.is_empty() {
+                    // A withdrawal ends where its route does.
+                    world.units[i].retreating = false;
                     break;
                 }
                 let hours = Self::next_hop_hours(&self.ctx, world, i).unwrap_or(1);

@@ -245,6 +245,17 @@ impl World {
                 }
             }
         }
+        for b in &mut self.naval_battles {
+            for s in &mut b.sides {
+                s.base.stacks.retain(|&x| x != i);
+                if s.base.commander == Some(i) {
+                    s.base.commander = None;
+                }
+                if s.base.stacks.is_empty() {
+                    s.left = true;
+                }
+            }
+        }
     }
 
     /// The experience of a new unit of `tag` (`0x478610`, `0x479E20`):

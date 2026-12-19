@@ -12,7 +12,9 @@ pub const MIN_ORG_TO_FIRE: f32 = 0.5;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Params {
-    pub org_min: f32,                   // combat[90]
+    /// Land damage of a hit: `min + rand() % (range + 1)` — the ranges
+    /// hold the raw `misc.txt` values; the game stores each plus one.
+    pub org_min: f32, // combat[90]
     pub org_range: u32,                 // combat[91]
     pub org_range_hard_on_soft: u32,    // combat[92]
     pub str_min: f32,                   // combat[93]
@@ -196,6 +198,60 @@ pub struct Params {
     /// Damage taken during each combat event, by event: ORG and STR taken
     /// by attackers, then ORG and STR taken by defenders.
     pub event_damage: [[f32; 4]; 7], // combat[234..=261]
+
+    // Naval combat and detection (`re/naval` §2.1).
+    /// Naval multiplier for a ship over the side's best command limit.
+    pub naval_over_command_limit: f32, // combat[20]
+    /// Default naval combat modifiers without supplies / fuel.
+    pub naval_no_supplies: f32, // combat[29]
+    pub naval_no_fuel: f32, // combat[32]
+    /// Per non-transport ship above two of friendly owners on the side.
+    pub naval_overstacking: f32, // combat[36]
+    /// Chance (percent) that a ship evades a shot while it has defences
+    /// left this hour, and once they are used up.
+    pub naval_evade_with_defences: f32, // combat[75] × 100
+    pub naval_evade_without_defences: f32, // combat[79] × 100
+    /// Per skill point of an admiral within his limit.
+    pub naval_leader_skill: f32, // combat[88]
+    /// Damage of one naval hit: ORG `min + rand() % (range + 1)`, likewise
+    /// STR (raw `misc.txt` values; the game stores each range plus one).
+    pub naval_org_min: f32, // combat[101]
+    pub naval_org_range: u32, // combat[102]
+    pub naval_str_min: f32, // combat[103]
+    pub naval_str_range: u32, // combat[104]
+    /// Percent chance of a critical hit on a ship (an integer within
+    /// 0..=100) and its STR multiplier.
+    pub naval_critical_chance: f32, // combat[116]
+    pub naval_critical_str: f32, // combat[117]
+    /// ORG and STR a ship takes from other ships, and the extra factors for
+    /// submarines.
+    pub naval_org_damage: f32, // combat[137]
+    pub naval_str_damage: f32, // combat[138]
+    pub sub_org_damage: f32, // combat[139]
+    pub sub_str_damage: f32, // combat[140]
+    /// Detection of fleets made only of submarines.
+    pub sub_detection: f32, // combat[141]
+    /// Screens-to-capitals factor of a fleet's composition (1: off).
+    pub screens_ratio: f32, // combat[218]
+    /// Screen or capital targeting: −1 both positionings, else a roll in
+    /// `0..n` against the enemy's positioning.
+    pub naval_targeting: i32, // combat[220]
+    /// Positioning: daytime bonus, per skill point of the side's commander,
+    /// per fleet of the side, and by composition (1 − share).
+    pub positioning_day: f32, // combat[221]
+    pub positioning_skill: f32, // combat[222]
+    pub positioning_fleet: f32, // combat[223]
+    pub positioning_composition: f32, // combat[224]
+    /// Minimum and maximum positioning of every ship type at the start
+    /// (`max_positioning` / `min_positioning` commands raise them).
+    pub min_positioning: f32, // country[38]
+    pub max_positioning: f32, // country[39]
+    /// Friendly and enemy army detection chance every country starts with;
+    /// naval detection gains 1 % per point their sum is above 120.
+    pub friendly_detection: f32, // country[17]
+    pub enemy_detection: f32, // country[18]
+    /// Chance of surprise in naval battles (`surprise which = naval`).
+    pub naval_surprise: f32, // country[33]
 
     // `country` section: every country starts with these.
     /// Divides attrition (`attrition` commands change it).
@@ -440,6 +496,35 @@ impl Default for Params {
                 [0.75, 0.5, 0.25, 0.5], // tactical withdrawal
                 [1.0, 0.8, 1.5, 1.0],   // breakthrough
             ],
+            naval_over_command_limit: -0.25,
+            naval_no_supplies: 0.0,
+            naval_no_fuel: 0.0,
+            naval_overstacking: -0.01,
+            naval_evade_with_defences: 80.0,
+            naval_evade_without_defences: 60.0,
+            naval_leader_skill: 0.02,
+            naval_org_min: 3.0,
+            naval_org_range: 6,
+            naval_str_min: 1.0,
+            naval_str_range: 2,
+            naval_critical_chance: 10.0,
+            naval_critical_str: 10.0,
+            naval_org_damage: 1.0,
+            naval_str_damage: 1.0,
+            sub_org_damage: 6.0,
+            sub_str_damage: 1.0,
+            sub_detection: 0.5,
+            screens_ratio: 1.0,
+            naval_targeting: 100,
+            positioning_day: 0.4,
+            positioning_skill: 0.1,
+            positioning_fleet: -0.02,
+            positioning_composition: -0.5,
+            min_positioning: 0.1,
+            max_positioning: 0.2,
+            friendly_detection: 40.0,
+            enemy_detection: 80.0,
+            naval_surprise: 1.0,
             country_attrition: 1.0,
             hq_ese: 0.01,
             event_hq_chance: 1.0,
@@ -571,6 +656,49 @@ impl Params {
             (232, &mut p.event_speed_bonus),
         ] {
             f("combat", n, v);
+        }
+        // Naval combat (`re/naval` §2.1).
+        for (n, v) in [
+            (20, &mut p.naval_over_command_limit),
+            (29, &mut p.naval_no_supplies),
+            (32, &mut p.naval_no_fuel),
+            (36, &mut p.naval_overstacking),
+            (88, &mut p.naval_leader_skill),
+            (101, &mut p.naval_org_min),
+            (103, &mut p.naval_str_min),
+            (117, &mut p.naval_critical_str),
+            (137, &mut p.naval_org_damage),
+            (138, &mut p.naval_str_damage),
+            (139, &mut p.sub_org_damage),
+            (140, &mut p.sub_str_damage),
+            (141, &mut p.sub_detection),
+            (218, &mut p.screens_ratio),
+            (221, &mut p.positioning_day),
+            (222, &mut p.positioning_skill),
+            (223, &mut p.positioning_fleet),
+            (224, &mut p.positioning_composition),
+        ] {
+            f("combat", n, v);
+        }
+        percent(75, &mut p.naval_evade_with_defences);
+        percent(79, &mut p.naval_evade_without_defences);
+        i(102, &mut p.naval_org_range);
+        i(104, &mut p.naval_str_range);
+        // `0x78AEAB..0x78AF48`: an integer, kept within 0..=100, stored as f32.
+        if let Some(x) = misc.get("combat", 116) {
+            p.naval_critical_chance = (x as i32).clamp(0, 100) as f32;
+        }
+        if let Some(x) = misc.get("combat", 220) {
+            p.naval_targeting = x as i32;
+        }
+        for (n, v) in [
+            (17, &mut p.friendly_detection),
+            (18, &mut p.enemy_detection),
+            (33, &mut p.naval_surprise),
+            (38, &mut p.min_positioning),
+            (39, &mut p.max_positioning),
+        ] {
+            f("country", n, v);
         }
         percent(73, &mut p.evade_with_defences);
         percent(77, &mut p.evade_without_defences);
